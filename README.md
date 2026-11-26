@@ -41,28 +41,41 @@ To deepen understanding of graphics programming and low-level memory management,
 
 ---
 
-## Engine Architecture Roadmap
+## Notable Features
 
-The roadmap below tracks what is in place and what comes next as Schwengine evolves:
+- **CPU-Side Frustum Culling & Transparent Sorting:** Bounding-box vs. camera frustum checks (`extractFrustumPlanes`, `isBoxInFrustum`) for single-instance submeshes, paired with back-to-front distance sorting for alpha-blended (`alphaMode == 2`) draws.
+- **Directional PCF & Cached Point Shadows:** A `2048×2048` directional shadow pass with Percentage-Closer Filtering (PCF) and a cached `samplerCubeArray` point-light shadow pass (`pointShadowsDirty`) supporting up to 24 point lights at zero per-frame cost for static scenes.
+- **PBR & Image-Based Lighting (IBL):** Metallic-roughness maps/factors and split-sum IBL cubemaps (`irradiance`, `prefilter`, `BRDF LUT`) wired directly into the descriptor set and material pipeline.
+- **Dynamic Texture Resolution Capping & VRAM Telemetry:** Runtime texture resizing (`reloadTexturesWithCap()`) backed by CPU-side `CachedTextureSource` pixel buffers, alongside live device-local heap/budget reporting via `VK_EXT_memory_budget` (`logVRAMBudget()`).
 
-### Phase 1: Performance & Multi-Threading Optimization
-- **CPU-Side Frustum Culling:** Implemented bounding-box vs. camera frustum checks (`extractFrustumPlanes`, `isBoxInFrustum`) for single-instance submeshes and back-to-front sorting for transparent (`alphaMode == 2`) draws.
-- **Worker Thread Command Buffer Recording:** Move `recordCommandBuffer` loops to a parallel job system to saturate CPU cores.
-- **GPU Profiling:** Integrate RenderDoc capture passes to isolate driver stalls and draw-call overhead.
+---
 
-### Phase 2: Dynamic Lighting & Shadows
-- **Directional PCF & Cached Point Shadows:** Implemented a `2048×2048` directional shadow pass with PCF and a cached `samplerCubeArray` point-light shadow pass (`pointShadowsDirty`) for up to 24 point lights.
-- **Selective / Dynamic Shadow Updates & CSM:** Add per-light invalidation or static-cache + dynamic-draw overlays for moving meshes/lights, and expand directional shadows toward Cascaded Shadow Maps (CSM) for larger outdoor worlds.
-- **Clustered / Tiled Lighting:** Scale local light evaluation for larger scenes with many active lights.
+## Notable TODO Features
 
-### Phase 3: Modern PBR (Physically Based Rendering)
-- **Metallic, Roughness & IBL:** Wired metallic-roughness maps/factors and split-sum IBL cubemaps (`irradiance`, `prefilter`, `BRDF LUT`) into the descriptor set and material pipeline.
-- **BRDF & Material Refinement:** Continue tuning microfacet specular response, roughness/normal map interactions, and material parameter handling.
+### Custom Rigid-Body Physics Engine (Zero-Dependency)
+- **Fixed-Timestep Simulation Loop:** Decouple physics integration from variable rendering frame rates using an accumulator loop and interpolated transforms.
+- **Broadphase & Spatial Partitioning (BVH):** Implement a Dynamic Bounding Volume Hierarchy (BVH) for fast broadphase collision pair culling, raycasting, and scene queries.
+- **Narrowphase Collision Detection:** Build OBB/Convex hull intersection and contact manifold generation (SAT or GJK/EPA).
+- **Impulse-Based Constraint Solver:** Implement a sequential impulse solver supporting restitution, friction, angular velocity, and stacking stability.
+- **Compound Rigid Bodies & Inertia Tensors:** Dynamically compute composite mass, center of mass, and 3×3 inertia tensors for welded multi-part vehicles.
+- **Vehicle Dynamics:** Implement raycast wheel suspension, steering/drivetrain forces, and off-center thruster/propeller impulses.
 
-### Phase 4: Scene Architecture & Systems
-- **Dynamic Texture Resolution Capping & VRAM Telemetry:** Implemented `CachedTextureSource`, `reloadTexturesWithCap()`, and `VK_EXT_memory_budget` reporting (`logVRAMBudget()`).
-- **Spatial Partitioning (BVH):** Implement Bounding Volume Hierarchies for raycasting, collision detection, and efficient queries.
-- **Async Asset Streaming:** Move file I/O and texture decoding to background worker threads to eliminate stutter.
+### Vehicle Builder & Sandbox Systems
+- **3D Grid-Snapping Editor:** Extend existing camera raycasting to place, orient, weld, and remove modular vehicle blocks in real time.
+- **Blueprint & Scene Serialization:** Save and load custom vehicle blueprints, scene object transforms, and light setups to/from disk.
+- **Audio Integration:** Add lightweight spatial audio playback for engine RPM, thrusters, and collision impacts.
+
+### Rendering, Lighting & Post-Processing
+- **Dynamic Shadow Updates & CSM:** Upgrade point-light shadow caching to per-light invalidation or static-cache + dynamic-draw overlays for moving vehicles, and expand directional shadows to Cascaded Shadow Maps (CSM) for larger test arenas.
+- **HDR Pipeline & Post-Processing:** Render to an offscreen `RGBA16F` target with ACES/Filmic tone mapping and Bloom.
+- **Anti-Aliasing & SSAO:** Add MSAA/FXAA/TAA to smooth high-contrast edges and Screen-Space Ambient Occlusion for grounded contact shadows.
+- **Clustered / Tiled Lighting:** Scale local light evaluation for scenes with many active dynamic lights (e.g., vehicle headlights and arena lighting).
+
+### Memory, Performance & Engine Architecture
+- **GPU Memory Sub-Allocator:** Replace per-resource `vkAllocateMemory` calls with a custom slab/arena allocator to stay well within driver `maxMemoryAllocationCount` limits.
+- **Compressed Textures (BC7 / KTX2):** Support block-compressed texture formats to cut VRAM consumption by 4×–6× on high-resolution assets.
+- **Multi-Threaded Recording & Async Streaming:** Move command buffer recording, file I/O, and texture decoding to background worker threads.
+- **GPU Profiling & Legacy Cleanup:** Integrate RenderDoc capture hooks, remove the nonfunctional mesh selector in `Engine Settings`, and phase out legacy single-buffer hooks in `VulkanContext`.
 
 ---
 
