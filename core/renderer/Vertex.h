@@ -2,7 +2,8 @@
 
 #include <vulkan/vulkan.h>
 #include "Vector4.h"
-#include "Vector2.h" 
+#include "Vector2.h"
+#include "Matrix4x4.h"
 #include "Array.h"
 
 struct Vertex {
@@ -48,4 +49,19 @@ struct Vertex {
 
         return attributes;
     }
+};
+
+struct PointLight {
+    Vector4 position;
+    Vector4 color;
+
+    PointLight(Vector4 p = Vector4(0.0f, 0.0f, 0.0f, 0.0f), Vector4 c = Vector4(0.0f, 0.0f, 0.0f, 0.0f))
+        : position(p), color(c) {
+    }
+};
+
+struct InstanceData {
+    Matrix4x4 modelMatrix; // 64 bytes
+    uint32_t textureIndex; // 4 bytes
+    float padding[3];      // 12 bytes of padding to align to 16 bytes
 };

@@ -14,7 +14,11 @@ set(SOURCES
     core/camera.cpp
     math/MathUtils.cpp
     core/renderer/VulkanContext.cpp
+    core/renderer/ModelLoader.cpp
+    core/renderer/VulkanIBL.cpp
     core/renderer/Pipeline.cpp
+    core/renderer/VulkanShadows.cpp
+    core/renderer/VulkanResources.cpp
     core/renderer/Descriptors.cpp
     vendor/tiny_obj_loader.cpp
     vendor/stb_image.cpp
@@ -32,6 +36,7 @@ set(HEADERS
     math/Vector4.h
     core/renderer/Vertex.h
     core/renderer/VulkanContext.h
+    core/renderer/ModelLoader.h
     core/renderer/Pipeline.h
     core/renderer/Descriptors.h
 )
@@ -114,13 +119,28 @@ endmacro()
 # Try to compile standard shaders
 compile_shader("shader.vert" "vert.spv")
 compile_shader("shader.frag" "frag.spv")
+compile_shader("shadow.vert" "shadow.vert.spv")
+compile_shader("point_shadow.vert" "point_shadow.vert.spv")
+compile_shader("point_shadow.frag" "point_shadow.frag.spv")
 
 # Try to compile optional tessellation shaders
 compile_shader("shader.tesc" "tesc.spv")
 compile_shader("shader.tese" "tese.spv")
 
+# IBL compute shaders
+compile_shader("equirect_to_cube.comp" "equirect_to_cube.spv")
+compile_shader("irradiance.comp" "irradiance.spv")
+compile_shader("prefilter.comp"  "prefilter.spv")
+compile_shader("brdf_lut.comp"   "brdf_lut.spv")
+
 # Tie the successfully compiled binary outputs directly to the main target loop
 if(COMPILED_SHADERS)
     add_custom_target(CompileShaders ALL DEPENDS ${COMPILED_SHADERS})
     add_dependencies(${PROJECT_NAME} CompileShaders)
+
+    add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+        "${CMAKE_BINARY_DIR}/shaders"
+        "$<TARGET_FILE_DIR:${PROJECT_NAME}>/shaders"
+    )
 endif()

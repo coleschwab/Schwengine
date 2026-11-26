@@ -2,9 +2,9 @@
 
 // 1. Inputs from your C++ Vertex struct
 layout(location = 0) in vec4 inPosition;
-layout(location = 1) in vec4 inNormal;
+layout(location = 1) in vec4 inColor;
 layout(location = 2) in vec2 inTexCoord;
-layout(location = 3) in vec4 inColor; // <-- ADDED: We must read the paint color from C++!
+layout(location = 3) in vec4 inNormal;
 
 // 2. Outputs to Fragment Shader (MUST MATCH .FRAG EXACTLY)
 layout(location = 0) out vec4 fragColor;
@@ -15,16 +15,22 @@ layout(location = 3) out vec3 fragPos;
 layout(set = 0, binding = 0) uniform UniformBufferObject {
     mat4 view;
     mat4 proj;
+    vec4 cameraPos;
+    mat4 lightSpaceMatrix;
 } ubo;
 
-// We leave the push constant here to align memory, but we don't need to 
-// forward the index because the fragment shader can read it directly!
+// 100-byte Push Constant Block (matches Pipeline & shader.frag)
 layout(push_constant) uniform PushConstants {
     mat4 model;
     uint textureIndex;
     uint emissiveIndex;
     uint aoIndex;
     uint normalIndex;
+    uint metallicRoughnessIndex;
+    float metallicFactor;
+    float roughnessFactor;
+    uint alphaMode;
+    float alphaCutoff;
 } push;
 
 struct InstanceData {
@@ -39,16 +45,16 @@ layout(std140, set = 0, binding = 3) readonly buffer InstanceBuffer {
 
 void main() {
     mat4 currentModel = instanceData.instances[gl_InstanceIndex].model;
-    
+
     vec4 worldPos = currentModel * vec4(inPosition.xyz, 1.0);
     gl_Position = ubo.proj * ubo.view * worldPos;
-    
-    // 3. Pass the exactly matched data to the fragment shader
+
+    // 3. Pass the exact matched data to the fragment shader
     fragColor = inColor;
     fragTexCoord = inTexCoord;
-    
+
     mat3 normalMatrix = transpose(inverse(mat3(currentModel)));
     fragNormal = normalize(normalMatrix * inNormal.xyz);
-    
+
     fragPos = worldPos.xyz;
 }

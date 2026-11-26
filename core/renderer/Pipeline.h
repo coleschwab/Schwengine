@@ -14,15 +14,17 @@ public:
         const std::string& tescFilePath,
         const std::string& teseFilePath,
         VkPolygonMode polygonMode = VK_POLYGON_MODE_FILL,
-        VkCullModeFlags cullMode = VK_CULL_MODE_NONE
+        VkCullModeFlags cullMode = VK_CULL_MODE_NONE,
+        bool enableBlending = false,
+        bool depthWriteEnable = true
     );
 
     ~Pipeline();
 
     void bind(VkCommandBuffer commandBuffer);
 
-    // ADD THIS EXACT LINE:
     VkPipelineLayout getLayout() const { return pipelineLayout; }
+    static VkShaderModule createShaderModule(VkDevice device, const std::string& filename);
 
 private:
     VkDevice device;
@@ -39,6 +41,8 @@ private:
         const std::string& tescFilePath,
         const std::string& teseFilePath,
         VkPolygonMode polygonMode,
-        VkCullModeFlags cullMode
+        VkCullModeFlags cullMode,
+        bool enableBlending,
+        bool depthWriteEnable
     );
 };

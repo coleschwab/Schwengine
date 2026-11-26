@@ -7,13 +7,23 @@ private:
     VkDevice device;
     uint32_t activeImageCount;
     VkBuffer* uniformBuffers;
-	VkBuffer* instanceBuffers;
+    VkBuffer* instanceBuffers;
     VkDeviceSize instanceBufferSize;
     VkDeviceSize uboSize;
 
-    // --- NEW VARIABLES ---
     VkBuffer* lightBuffers;
     VkDeviceSize lightBufferSize;
+
+    VkImageView irradianceView;
+    VkImageView prefilterView;
+    VkImageView brdfLUTView;
+    VkSampler   iblSampler;
+
+    VkImageView shadowMapView;
+    VkSampler   shadowSampler;
+
+    VkImageView pointShadowMapView;
+    VkSampler   pointShadowSampler;
 
     VkDescriptorSetLayout descriptorSetLayout;
     VkDescriptorPool descriptorPool;
@@ -21,14 +31,29 @@ private:
 
     void createDescriptorSetLayout();
     void createDescriptorPool();
-    void createDescriptorSets(const std::vector<VkImageView>& imageViews, VkSampler sampler);
+    void createDescriptorSets(
+        const std::vector<VkImageView>& imageViews, VkSampler sampler,
+        VkImageView irradianceView,
+        VkImageView prefilterView,
+        VkImageView brdfLUTView,
+        VkSampler iblSampler,
+        VkImageView shadowMapView,
+        VkSampler shadowSampler);
 
 public:
     Descriptors(VkDevice device, uint32_t activeImageCount,
         VkBuffer* uniformBuffers, VkDeviceSize uboSize,
         VkBuffer* lightBuffers, VkDeviceSize lightBufferSize,
         VkBuffer* instanceBuffers, VkDeviceSize instanceBufferSize,
-        const std::vector<VkImageView>& imageViews, VkSampler sampler);
+        const std::vector<VkImageView>& imageViews, VkSampler sampler,
+        VkImageView irradianceView,
+        VkImageView prefilterView,
+        VkImageView brdfLUTView,
+        VkSampler iblSampler,
+        VkImageView shadowMapView = VK_NULL_HANDLE,
+        VkSampler shadowSampler = VK_NULL_HANDLE,
+        VkImageView pointShadowMapView = VK_NULL_HANDLE,
+        VkSampler pointShadowSampler = VK_NULL_HANDLE);
 
     ~Descriptors();
 

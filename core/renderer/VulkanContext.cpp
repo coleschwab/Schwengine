@@ -1,214 +1,73 @@
 #include "VulkanContext.h"
-#include <iostream>
-#include <stdexcept>
-#include <algorithm>
-#include <fstream>
-#include <chrono>
 #include "Vertex.h"
 #include "Array.h"
+#include "camera.h"
+
 #include "imgui.h"
 #include "imgui_impl_win32.h"
 #include "imgui_impl_vulkan.h"
-#include "camera.h"
-#include "stb_image.h"
-#include <unordered_map>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
 #include <filesystem>
+#include <iostream>
+#include <stdexcept>
 #include <string>
+#include <unordered_map>
 
-#define CGLTF_IMPLEMENTATION
-#include "cgltf.h"
+namespace {
+    Matrix4x4 makeVulkanOrtho(float left, float right, float bottom, float top, float nearP, float farP) {
+        Matrix4x4 res;
+        for (int i = 0; i < 16; ++i) res.m[i] = 0.0f;
 
-struct TextureData {
-    unsigned char* pixels;
-    int width, height, channels;
-};
+        float rl = right - left;
+        float tb = top - bottom;
+        float fn = farP - nearP;
 
-struct ModelData {
-    std::vector<Vertex> vertices;
-    std::vector<uint32_t> indices;
-    std::vector<SubMesh> subMeshes;
-    std::vector<TextureData> textures;
-};
-
-ModelData loadModel(const std::string& filepath, float scale) {
-    ModelData model;
-
-    cgltf_options options = {};
-    cgltf_data* data = NULL;
-
-    // 1. Parse the JSON/Header structure of the .glb file
-    cgltf_result result = cgltf_parse_file(&options, filepath.c_str(), &data);
-    if (result != cgltf_result_success) {
-        throw std::runtime_error("Failed to parse glTF file: " + filepath);
+        res.m[0] = 2.0f / rl;
+        res.m[5] = -2.0f / tb; // Vulkan NDC Y points down
+        res.m[10] = -1.0f / fn; // Vulkan depth [0, 1]
+        res.m[12] = -(right + left) / rl;
+        res.m[13] = (top + bottom) / tb;
+        res.m[14] = -nearP / fn;
+        res.m[15] = 1.0f;
+        return res;
     }
 
-    // 2. Load the actual binary data (Vertices, Textures, etc.) into memory
-    result = cgltf_load_buffers(&options, data, filepath.c_str());
-    if (result != cgltf_result_success) {
-        cgltf_free(data);
-        throw std::runtime_error("Failed to load glTF buffers: " + filepath);
+    void extractFrustumPlanes(const Matrix4x4& vp, Vector4 planes[6]) {
+        planes[0] = Vector4(vp.m[3] + vp.m[0], vp.m[7] + vp.m[4], vp.m[11] + vp.m[8], vp.m[15] + vp.m[12]);
+        planes[1] = Vector4(vp.m[3] - vp.m[0], vp.m[7] - vp.m[4], vp.m[11] - vp.m[8], vp.m[15] - vp.m[12]);
+        planes[2] = Vector4(vp.m[3] + vp.m[1], vp.m[7] + vp.m[5], vp.m[11] + vp.m[9], vp.m[15] + vp.m[13]);
+        planes[3] = Vector4(vp.m[3] - vp.m[1], vp.m[7] - vp.m[5], vp.m[11] - vp.m[9], vp.m[15] - vp.m[13]);
+        planes[4] = Vector4(vp.m[2], vp.m[6], vp.m[10], vp.m[14]);
+        planes[5] = Vector4(vp.m[3] - vp.m[2], vp.m[7] - vp.m[6], vp.m[11] - vp.m[10], vp.m[15] - vp.m[14]);
     }
 
-    // --- EXTRACT EMBEDDED IMAGES ---
-    for (cgltf_size i = 0; i < data->images_count; ++i) {
-        std::cout << "Decompressing texture " << (i + 1) << " of " << data->images_count << "..." << std::endl;
-        cgltf_image* image = &data->images[i];
-        TextureData texData{ nullptr, 0, 0, 0 };
+    bool isBoxInFrustum(const AABB& localBox, const Matrix4x4& model, const Vector4 planes[6]) {
+        Vector4 corners[8] = {
+            model * Vector4(localBox.minBounds.x, localBox.minBounds.y, localBox.minBounds.z, 1.0f),
+            model * Vector4(localBox.maxBounds.x, localBox.minBounds.y, localBox.minBounds.z, 1.0f),
+            model * Vector4(localBox.minBounds.x, localBox.maxBounds.y, localBox.minBounds.z, 1.0f),
+            model * Vector4(localBox.maxBounds.x, localBox.maxBounds.y, localBox.minBounds.z, 1.0f),
+            model * Vector4(localBox.minBounds.x, localBox.minBounds.y, localBox.maxBounds.z, 1.0f),
+            model * Vector4(localBox.maxBounds.x, localBox.minBounds.y, localBox.maxBounds.z, 1.0f),
+            model * Vector4(localBox.minBounds.x, localBox.maxBounds.y, localBox.maxBounds.z, 1.0f),
+            model * Vector4(localBox.maxBounds.x, localBox.maxBounds.y, localBox.maxBounds.z, 1.0f),
+        };
 
-        if (image->buffer_view) {
-            uint8_t* bufferData = (uint8_t*)image->buffer_view->buffer->data + image->buffer_view->offset;
-            // stbi_load_from_memory decodes the raw binary directly from RAM!
-            texData.pixels = stbi_load_from_memory(bufferData, (int)image->buffer_view->size, &texData.width, &texData.height, &texData.channels, STBI_rgb_alpha);
+        for (int p = 0; p < 6; ++p) {
+            int outsideCount = 0;
+            for (int c = 0; c < 8; ++c) {
+                float dist = planes[p].x * corners[c].x + planes[p].y * corners[c].y + planes[p].z * corners[c].z + planes[p].w;
+                if (dist < 0.0f) {
+                    outsideCount++;
+                }
+            }
+            if (outsideCount == 8) return false;
         }
-        model.textures.push_back(texData);
+        return true;
     }
-
-    // 3. Prove it worked!
-    std::cout << "Successfully loaded glTF!" << std::endl;
-    std::cout << "Found " << data->meshes_count << " mesh(es) and " << data->materials_count << " material(s)." << std::endl;
-
-    uint32_t vertexOffset = 0;
-    uint32_t indexOffset = 0;
-
-    // 1. Loop through the NODES, not the raw meshes!
-    for (cgltf_size i = 0; i < data->nodes_count; ++i) {
-        if (i % 50 == 0) { // Print every 50 nodes to avoid spamming the console too hard
-            std::cout << "Parsing 3D geometry node " << i << " of " << data->nodes_count << "..." << std::endl;
-        }
-        cgltf_node* node = &data->nodes[i];
-
-        // Skip nodes that don't contain geometry (like cameras or empty attachment points)
-        if (!node->mesh) continue;
-
-        cgltf_mesh* mesh = node->mesh;
-
-        // Get the exact world position/rotation matrix of this specific car part
-        float transformMat[16];
-        cgltf_node_transform_world(node, transformMat);
-
-        for (cgltf_size j = 0; j < mesh->primitives_count; ++j) {
-            cgltf_primitive* primitive = &mesh->primitives[j];
-
-            // Failsafe: Ignore 2D helper lines or splines left by the 3D artist
-            if (primitive->type != cgltf_primitive_type_triangles) continue;
-
-            cgltf_accessor* posAccessor = nullptr;
-            cgltf_accessor* normAccessor = nullptr;
-            cgltf_accessor* uvAccessor = nullptr;
-
-            for (cgltf_size k = 0; k < primitive->attributes_count; ++k) {
-                cgltf_attribute* attr = &primitive->attributes[k];
-                if (attr->type == cgltf_attribute_type_position) posAccessor = attr->data;
-                else if (attr->type == cgltf_attribute_type_normal) normAccessor = attr->data;
-                else if (attr->type == cgltf_attribute_type_texcoord) uvAccessor = attr->data;
-            }
-
-            if (!posAccessor || !primitive->indices) continue;
-
-            // Setup the SubMesh for our engine
-            SubMesh subMesh{};
-            subMesh.startIndex = indexOffset;
-            subMesh.indexCount = static_cast<uint32_t>(primitive->indices->count);
-            subMesh.textureIndex = UINT32_MAX; // Default fallback
-            subMesh.emissiveIndex = UINT32_MAX;
-
-            // --- NEW: Default to white if the artist didn't specify a color ---
-            float matColor[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
-
-            // Map the material to the exact texture array index AND grab the paint color!
-            if (primitive->material && primitive->material->has_pbr_metallic_roughness) {
-
-                // 1. Check for Image Textures (Decals, License plates, etc.)
-                cgltf_texture_view* baseColorTex = &primitive->material->pbr_metallic_roughness.base_color_texture;
-                if (baseColorTex->texture && baseColorTex->texture->image) {
-                    subMesh.textureIndex = static_cast<uint32_t>(baseColorTex->texture->image - data->images);
-                }
-
-                if (primitive->material->emissive_texture.texture && primitive->material->emissive_texture.texture->image) {
-                    subMesh.emissiveIndex = static_cast<uint32_t>(primitive->material->emissive_texture.texture->image - data->images);
-                }
-
-                if (primitive->material->occlusion_texture.texture && primitive->material->occlusion_texture.texture->image) {
-                    subMesh.aoIndex = static_cast<uint32_t>(primitive->material->occlusion_texture.texture->image - data->images);
-                }
-
-                if (primitive->material->normal_texture.texture && primitive->material->normal_texture.texture->image) {
-                    subMesh.normalIndex = static_cast<uint32_t>(primitive->material->normal_texture.texture->image - data->images);
-                }
-
-                // 2. Check for Mathematical Paint Colors 
-                cgltf_float* factor = primitive->material->pbr_metallic_roughness.base_color_factor;
-                matColor[0] = factor[0];
-                matColor[1] = factor[1];
-                matColor[2] = factor[2];
-                matColor[3] = factor[3];
-            }
-
-            if (primitive->material && primitive->material->has_pbr_metallic_roughness) {
-                cgltf_texture_view* baseColor = &primitive->material->pbr_metallic_roughness.base_color_texture;
-                if (baseColor->texture && baseColor->texture->image) {
-                    subMesh.textureIndex = static_cast<uint32_t>(baseColor->texture->image - data->images);
-                }
-            }
-
-            // 3. Extract and BAKE the vertices
-            for (cgltf_size v = 0; v < posAccessor->count; ++v) {
-                Vertex vertex{};
-
-                float pos[3] = { 0, 0, 0 };
-                cgltf_accessor_read_float(posAccessor, v, pos, 3);
-
-                // BAKE THE TRANSFORM: Multiply the vertex position by the part's matrix
-                float worldX = transformMat[0] * pos[0] + transformMat[4] * pos[1] + transformMat[8] * pos[2] + transformMat[12];
-                float worldY = transformMat[1] * pos[0] + transformMat[5] * pos[1] + transformMat[9] * pos[2] + transformMat[13];
-                float worldZ = transformMat[2] * pos[0] + transformMat[6] * pos[1] + transformMat[10] * pos[2] + transformMat[14];
-
-                vertex.pos = { worldX * scale, worldY * scale, worldZ * scale, 1.0f };
-
-                if (normAccessor) {
-                    float norm[3] = { 0, 0, 0 };
-                    cgltf_accessor_read_float(normAccessor, v, norm, 3);
-
-                    // Rotate the normals so lighting doesn't break if the part was rotated
-                    float normX = transformMat[0] * norm[0] + transformMat[4] * norm[1] + transformMat[8] * norm[2];
-                    float normY = transformMat[1] * norm[0] + transformMat[5] * norm[1] + transformMat[9] * norm[2];
-                    float normZ = transformMat[2] * norm[0] + transformMat[6] * norm[1] + transformMat[10] * norm[2];
-
-                    vertex.normal = { normX, normY, normZ, 0.0f };
-                }
-                else {
-                    vertex.normal = { 0.0f, 1.0f, 0.0f, 0.0f };
-                }
-
-                if (uvAccessor) {
-                    float uv[2] = { 0, 0 };
-                    cgltf_accessor_read_float(uvAccessor, v, uv, 2);
-                    vertex.texCoord = { uv[0], uv[1] };
-                }
-                else {
-                    vertex.texCoord = { 0.0f, 0.0f };
-                }
-
-                vertex.color = { matColor[0], matColor[1], matColor[2], matColor[3] };
-                model.vertices.push_back(vertex);
-            }
-
-            // 4. Extract Indices
-            for (cgltf_size idx = 0; idx < primitive->indices->count; ++idx) {
-                uint32_t index = cgltf_accessor_read_index(primitive->indices, idx);
-                model.indices.push_back(index + vertexOffset);
-            }
-
-            model.subMeshes.push_back(subMesh);
-
-            vertexOffset += static_cast<uint32_t>(posAccessor->count);
-            indexOffset += static_cast<uint32_t>(primitive->indices->count);
-        }
-    }
-    // 4. Clean up the library's memory allocation
-    cgltf_free(data);
-
-    return model;
 }
 
 VulkanContext::VulkanContext()
@@ -239,6 +98,8 @@ VulkanContext::~VulkanContext() {
 
     graphicsPipeline.reset();
     wireframePipeline.reset();
+    transparentPipeline.reset();
+    shadowPipeline.reset();
     descriptors.reset();
 
     cleanupVertexBuffer();
@@ -271,7 +132,7 @@ void VulkanContext::initVulkan(HWND hwnd) {
     appInfo.apiVersion = VK_API_VERSION_1_3;
     windowHandle = hwnd;
 
-    const char* extensionNames[] = { "VK_KHR_surface", "VK_KHR_win32_surface" };
+    const char* extensionNames[] = { "VK_KHR_surface", "VK_KHR_win32_surface", "VK_EXT_memory_budget" };
 
     VkInstanceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
@@ -296,22 +157,18 @@ void VulkanContext::initVulkan(HWND hwnd) {
     createDepthResources();
     createFramebuffers();
 
-    // --- CRITICAL FIX: Command pool MUST exist before we load textures! ---
     createCommandPool();
     createCommandBuffers();
 
     scanAssetsFolder();
 
-    // --- REORDERED SECTION ---
-
-    // 1. Create uniform buffers first
     createUniformBuffers();
 
     if (textureSampler == VK_NULL_HANDLE) {
         createTextureSampler();
     }
     if (textureImageViews.empty()) {
-        createTextureImage(nullptr, 1, 1); // Creates the 1x1 emergency magenta pixel
+        createTextureImage(nullptr, 1, 1);
     }
 
     std::vector<VkImageView> paddedViews = textureImageViews;
@@ -319,9 +176,23 @@ void VulkanContext::initVulkan(HWND hwnd) {
         paddedViews.push_back(paddedViews[0]);
     }
 
-    // 2. Initialize Descriptors BEFORE loading the mesh!
-    // Note: We safely pass VK_NULL_HANDLE for the sampler here because 
-    // loadMeshIntoBuffer will create the real one in a millisecond.
+    loadHDREnvironment("meadow_2_2k.hdr");
+    createEnvCubemap(512);
+    convertEquirectToCubemap(512);
+
+    createIBLResources();
+    generateIrradianceMap(32);
+    generatePrefilteredMap(128);
+    generateBRDFLUT(512);
+
+    createShadowResources();
+    createShadowRenderPass();
+    createShadowFramebuffer();
+
+    createPointShadowResources();
+    createPointShadowRenderPass();
+    createPointShadowFramebuffers();
+
     descriptors = std::make_unique<Descriptors>(
         device,
         activeImageCount,
@@ -329,14 +200,22 @@ void VulkanContext::initVulkan(HWND hwnd) {
         sizeof(UniformBufferObject),
         lightBuffers.data(),
         sizeof(LightBufferObject),
-        instanceBuffers.data(),       
-        sizeof(InstanceData) * 50000,  
+        instanceBuffers.data(),
+        sizeof(InstanceData) * 50000,
         paddedViews,
-        textureSampler
+        textureSampler,
+        irradianceView,
+        prefilterView,
+        brdfLUTView,
+        iblSampler,
+        shadowImageView,
+        shadowSampler,
+        pointShadowCubeArrayView,
+        pointShadowSampler
     );
 
-    // --- END REORDERED SECTION ---
-     
+    createShadowPipeline();
+    createPointShadowPipeline();
     rebuildPipelines();
 
     createSyncObjects();
@@ -345,7 +224,6 @@ void VulkanContext::initVulkan(HWND hwnd) {
 
     std::cout << "Schwengine Graphics Pipeline fully initialized!" << std::endl;
 }
-
 
 void VulkanContext::listGPUs() {
     uint32_t deviceCount = 0;
@@ -423,7 +301,24 @@ QueueFamilyIndices VulkanContext::findQueueFamilies(VkPhysicalDevice device) {
 
 void VulkanContext::createLogicalDevice() {
     QueueFamilyIndices indices = findQueueFamilies(physicalDevice);
-    const char* deviceExtensions[] = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+
+    uint32_t extCount = 0;
+    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
+    std::vector<VkExtensionProperties> availableExts(extCount);
+    vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, availableExts.data());
+
+    bool hasMemoryBudget = false;
+    for (const auto& ext : availableExts) {
+        if (std::strcmp(ext.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0) {
+            hasMemoryBudget = true;
+            break;
+        }
+    }
+
+    std::vector<const char*> deviceExtensions = { VK_KHR_SWAPCHAIN_EXTENSION_NAME };
+    if (hasMemoryBudget) {
+        deviceExtensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+    }
 
     float queuePriority = 1.0f;
     VkDeviceQueueCreateInfo queueCreateInfo{};
@@ -432,28 +327,27 @@ void VulkanContext::createLogicalDevice() {
     queueCreateInfo.queueCount = 1;
     queueCreateInfo.pQueuePriorities = &queuePriority;
 
-    // 1. Authorize the massive Bindless Texture Array
     VkPhysicalDeviceVulkan12Features features12{};
     features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
     features12.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
     features12.runtimeDescriptorArray = VK_TRUE;
     features12.descriptorBindingPartiallyBound = VK_TRUE;
 
-    // 2. Chain it to the standard features
     VkPhysicalDeviceFeatures2 deviceFeatures2{};
     deviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
     deviceFeatures2.pNext = &features12;
     deviceFeatures2.features.tessellationShader = VK_TRUE;
     deviceFeatures2.features.samplerAnisotropy = VK_TRUE;
+    deviceFeatures2.features.imageCubeArray = VK_TRUE;
 
     VkDeviceCreateInfo createInfo{};
     createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     createInfo.pQueueCreateInfos = &queueCreateInfo;
     createInfo.queueCreateInfoCount = 1;
-    createInfo.pNext = &deviceFeatures2;   // <-- Attach the features here
-    createInfo.pEnabledFeatures = nullptr; // <-- MUST be nullptr when using pNext!
-    createInfo.enabledExtensionCount = 1;
-    createInfo.ppEnabledExtensionNames = deviceExtensions;
+    createInfo.pNext = &deviceFeatures2;
+    createInfo.pEnabledFeatures = nullptr;
+    createInfo.enabledExtensionCount = static_cast<uint32_t>(deviceExtensions.size());
+    createInfo.ppEnabledExtensionNames = deviceExtensions.data();
 
     if (vkCreateDevice(physicalDevice, &createInfo, nullptr, &device) != VK_SUCCESS) {
         throw std::runtime_error("Failed to create logical device!");
@@ -505,11 +399,20 @@ VkPresentModeKHR VulkanContext::chooseSwapPresentMode(const SwapChainSupportDeta
     return VK_PRESENT_MODE_FIFO_KHR;
 }
 
+VkExtent2D VulkanContext::chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities) {
+    if (capabilities.currentExtent.width != UINT32_MAX) return capabilities.currentExtent;
+    VkExtent2D actualExtent = { 800, 600 };
+    actualExtent.width = std::max(capabilities.minImageExtent.width, std::min(capabilities.maxImageExtent.width, actualExtent.width));
+    actualExtent.height = std::max(capabilities.minImageExtent.height, std::min(capabilities.maxImageExtent.height, actualExtent.height));
+    return actualExtent;
+}
+
 void VulkanContext::rebuildPipelines() {
-    vkDeviceWaitIdle(device); // Halt the GPU
+    vkDeviceWaitIdle(device);
 
     graphicsPipeline.reset();
     wireframePipeline.reset();
+    transparentPipeline.reset();
 
     std::string tescPath = "";
     std::string tesePath = "";
@@ -519,22 +422,26 @@ void VulkanContext::rebuildPipelines() {
     graphicsPipeline = std::make_unique<Pipeline>(
         device, renderPass, descriptors->getLayout(),
         "shaders/vert.spv", "shaders/frag.spv",
-        tescPath, tesePath, VK_POLYGON_MODE_FILL, cullMode
+        tescPath, tesePath, VK_POLYGON_MODE_FILL, cullMode,
+        false, // enableBlending
+        true   // depthWriteEnable
     );
 
     wireframePipeline = std::make_unique<Pipeline>(
         device, renderPass, descriptors->getLayout(),
         "shaders/vert.spv", "shaders/frag.spv",
-        tescPath, tesePath, VK_POLYGON_MODE_LINE, cullMode
+        tescPath, tesePath, VK_POLYGON_MODE_LINE, cullMode,
+        false, // enableBlending
+        true   // depthWriteEnable
     );
-}
 
-VkExtent2D VulkanContext::chooseSwapExtent(const VkSurfaceCapabilitiesKHR& capabilities) {
-    if (capabilities.currentExtent.width != UINT32_MAX) return capabilities.currentExtent;
-    VkExtent2D actualExtent = { 800, 600 };
-    actualExtent.width = std::max(capabilities.minImageExtent.width, std::min(capabilities.maxImageExtent.width, actualExtent.width));
-    actualExtent.height = std::max(capabilities.minImageExtent.height, std::min(capabilities.maxImageExtent.height, actualExtent.height));
-    return actualExtent;
+    transparentPipeline = std::make_unique<Pipeline>(
+        device, renderPass, descriptors->getLayout(),
+        "shaders/vert.spv", "shaders/frag.spv",
+        tescPath, tesePath, VK_POLYGON_MODE_FILL, VK_CULL_MODE_NONE,
+        true,  // enableBlending
+        false  // depthWriteEnable
+    );
 }
 
 void VulkanContext::initSwapChain() {
@@ -588,21 +495,18 @@ void VulkanContext::initSwapChain() {
     swapChainExtent = extent;
 }
 
+void VulkanContext::createImageViews() {
+    for (uint32_t i = 0; i < activeImageCount; i++) {
+        swapChainImageViews[i] = createImageView(swapChainImages[i], swapChainImageFormat, VK_IMAGE_ASPECT_COLOR_BIT);
+    }
+}
+
 void VulkanContext::createDepthResources() {
     VkFormat depthFormat = findDepthFormat();
-    createImage(swapChainExtent.width, swapChainExtent.height, depthFormat, VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, depthImage, depthImageMemory);
-    depthImageView = createImageView(depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT);
-}
-
-VkFormat VulkanContext::findDepthFormat() {
-    VkFormat candidates[] = { VK_FORMAT_D32_SFLOAT, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_FORMAT_D24_UNORM_S8_UINT };
-    return findSupportedFormat(candidates, 3, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT);
-}
-
-void VulkanContext::beginUI() {
-    ImGui_ImplVulkan_NewFrame();
-    ImGui_ImplWin32_NewFrame();
-    ImGui::NewFrame();
+    createImage(swapChainExtent.width, swapChainExtent.height, 1, depthFormat,
+        VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, depthImage, depthImageMemory);
+    depthImageView = createImageView(depthImage, depthFormat, VK_IMAGE_ASPECT_DEPTH_BIT, 1);
 }
 
 void VulkanContext::createRenderPass() {
@@ -673,70 +577,43 @@ void VulkanContext::createFramebuffers() {
     }
 }
 
-void VulkanContext::createImage(uint32_t width, uint32_t height, VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage, VkMemoryPropertyFlags properties, VkImage& image, VkDeviceMemory& imageMemory) {
-    VkImageCreateInfo imageInfo{};
-    imageInfo.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-    imageInfo.imageType = VK_IMAGE_TYPE_2D;
-    imageInfo.extent = { width, height, 1 };
-    imageInfo.mipLevels = 1;
-    imageInfo.arrayLayers = 1;
-    imageInfo.format = format;
-    imageInfo.tiling = tiling;
-    imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    imageInfo.usage = usage;
-    imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
-    imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+void VulkanContext::cleanupSwapChain() {
+    if (depthImageView != VK_NULL_HANDLE) vkDestroyImageView(device, depthImageView, nullptr);
+    if (depthImage != VK_NULL_HANDLE) vkDestroyImage(device, depthImage, nullptr);
+    if (depthImageMemory != VK_NULL_HANDLE) vkFreeMemory(device, depthImageMemory, nullptr);
 
-    if (vkCreateImage(device, &imageInfo, nullptr, &image) != VK_SUCCESS) throw std::runtime_error("failed to create image!");
-
-    VkMemoryRequirements memRequirements;
-    vkGetImageMemoryRequirements(device, image, &memRequirements);
-
-    VkMemoryRequirements memReqs;
-    vkGetImageMemoryRequirements(device, image, &memReqs);
-    VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, memReqs.size, findMemoryType(memReqs.memoryTypeBits, properties) };
-    if (vkAllocateMemory(device, &allocInfo, nullptr, &imageMemory) != VK_SUCCESS) throw std::runtime_error("failed to allocate image memory!");
-
-    vkBindImageMemory(device, image, imageMemory, 0);
-}
-
-uint32_t VulkanContext::findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties) {
-    VkPhysicalDeviceMemoryProperties memProperties;
-    vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
-    for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
-        if ((typeFilter & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & properties) == properties) return i;
+    for (uint32_t i = 0; i < activeImageCount; i++) {
+        if (swapChainFramebuffers[i] != VK_NULL_HANDLE) vkDestroyFramebuffer(device, swapChainFramebuffers[i], nullptr);
+        if (swapChainImageViews[i] != VK_NULL_HANDLE) vkDestroyImageView(device, swapChainImageViews[i], nullptr);
     }
-    throw std::runtime_error("failed to find suitable memory type!");
+    if (swapChain != VK_NULL_HANDLE) vkDestroySwapchainKHR(device, swapChain, nullptr);
 }
 
-VkFormat VulkanContext::findSupportedFormat(VkFormat* candidates, int candidateCount, VkImageTiling tiling, VkFormatFeatureFlags features) {
-    for (int i = 0; i < candidateCount; i++) {
-        VkFormatProperties props;
-        vkGetPhysicalDeviceFormatProperties(physicalDevice, candidates[i], &props);
-        if (tiling == VK_IMAGE_TILING_LINEAR && (props.linearTilingFeatures & features) == features) return candidates[i];
-        if (tiling == VK_IMAGE_TILING_OPTIMAL && (props.optimalTilingFeatures & features) == features) return candidates[i];
+void VulkanContext::recreateSwapChain() {
+    RECT rect;
+    GetClientRect(windowHandle, &rect);
+    int width = rect.right - rect.left;
+    int height = rect.bottom - rect.top;
+
+    while (width == 0 || height == 0) {
+        MSG msg;
+        if (GetMessage(&msg, nullptr, 0, 0)) {
+            TranslateMessage(&msg);
+            DispatchMessage(&msg);
+        }
+        GetClientRect(windowHandle, &rect);
+        width = rect.right - rect.left;
+        height = rect.bottom - rect.top;
     }
-    throw std::runtime_error("failed to find supported format!");
-}
 
-VkImageView VulkanContext::createImageView(VkImage image, VkFormat format, VkImageAspectFlags aspectFlags) {
-    VkImageViewCreateInfo viewInfo{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, nullptr, 0, image, VK_IMAGE_VIEW_TYPE_2D, format, {}, { aspectFlags, 0, 1, 0, 1 } };
-    VkImageView imageView;
-    if (vkCreateImageView(device, &viewInfo, nullptr, &imageView) != VK_SUCCESS) throw std::runtime_error("failed to create image view!");
-    return imageView;
-}
+    vkDeviceWaitIdle(device);
 
-void VulkanContext::createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory) {
-    VkBufferCreateInfo bufferInfo{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, nullptr, 0, size, usage, VK_SHARING_MODE_EXCLUSIVE, 0, nullptr };
-    if (vkCreateBuffer(device, &bufferInfo, nullptr, &buffer) != VK_SUCCESS) throw std::runtime_error("failed to create buffer!");
+    cleanupSwapChain();
 
-    VkMemoryRequirements memRequirements;
-    vkGetBufferMemoryRequirements(device, buffer, &memRequirements);
-
-    VkMemoryAllocateInfo allocInfo{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, nullptr, memRequirements.size, findMemoryType(memRequirements.memoryTypeBits, properties) };
-    if (vkAllocateMemory(device, &allocInfo, nullptr, &bufferMemory) != VK_SUCCESS) throw std::runtime_error("failed to allocate buffer memory!");
-
-    vkBindBufferMemory(device, buffer, bufferMemory, 0);
+    initSwapChain();
+    createImageViews();
+    createDepthResources();
+    createFramebuffers();
 }
 
 void VulkanContext::createCommandPool() {
@@ -789,7 +666,119 @@ void VulkanContext::createSyncObjects() {
     }
 }
 
-void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex, const std::vector<RenderObject>& sceneObjects) {
+void VulkanContext::createUniformBuffers() {
+    VkDeviceSize bufferSize = sizeof(UniformBufferObject);
+    VkDeviceSize lightBufferSize = sizeof(LightBufferObject);
+    VkDeviceSize instanceBufferSize = sizeof(InstanceData) * 50000;
+
+    for (unsigned int i = 0; i < activeImageCount; i++) {
+        createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            uniformBuffers[i], uniformBuffersMemory[i]);
+
+        createBuffer(lightBufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            lightBuffers[i], lightBuffersMemory[i]);
+
+        createBuffer(instanceBufferSize,
+            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            instanceBuffers[i],
+            instanceBuffersMemory[i]);
+
+        vkMapMemory(device, instanceBuffersMemory[i], 0, instanceBufferSize, 0, &instanceBuffersMapped[i]);
+
+        deletionQueue.push_back([this, i]() {
+            vkDestroyBuffer(device, uniformBuffers[i], nullptr);
+            vkFreeMemory(device, uniformBuffersMemory[i], nullptr);
+            vkDestroyBuffer(device, lightBuffers[i], nullptr);
+            vkFreeMemory(device, lightBuffersMemory[i], nullptr);
+            vkDestroyBuffer(device, instanceBuffers[i], nullptr);
+            vkFreeMemory(device, instanceBuffersMemory[i], nullptr);
+            });
+    }
+}
+
+void VulkanContext::updateUniformBuffer(uint32_t currentImage, const Matrix4x4& viewMatrix, float modelScale) {
+    UniformBufferObject ubo{};
+    ubo.view = viewMatrix;
+
+    float aspect = swapChainExtent.width / (float)swapChainExtent.height;
+    ubo.projection = Matrix4x4::Perspective(0.7853f, aspect, 0.1f, 1000.0f);
+
+    const float* m = viewMatrix.m;
+    float camX = -(m[0] * m[12] + m[1] * m[13] + m[2] * m[14]);
+    float camY = -(m[4] * m[12] + m[5] * m[13] + m[6] * m[14]);
+    float camZ = -(m[8] * m[12] + m[9] * m[13] + m[10] * m[14]);
+    ubo.cameraPos = Vector4(camX, camY, camZ, 1.0f);
+
+    // Steep downward sun (~78 deg elevation instead of ~59 deg)
+    Vector4 sunDir = Vector4(0.15f, 1.0f, 0.10f, 0.0f).normalize();
+    Vector4 lightTarget(0.0f, 1.5f, 0.0f, 1.0f);
+    Vector4 lightPos = lightTarget + sunDir * 45.0f;
+    Vector4 lightUp(0.0f, 0.0f, -1.0f, 0.0f); // Avoids up-vector gimbal issues near vertical
+
+    Matrix4x4 lightView = Matrix4x4::LookAt(lightPos, lightTarget, lightUp);
+    Matrix4x4 lightProj = makeVulkanOrtho(-22.0f, 22.0f, -22.0f, 22.0f, 1.0f, 90.0f);
+    currentLightSpaceMatrix = lightProj * lightView;
+    ubo.lightSpaceMatrix = currentLightSpaceMatrix;
+
+    void* data;
+    vkMapMemory(device, uniformBuffersMemory[currentImage], 0, sizeof(ubo), 0, &data);
+    memcpy(data, &ubo, sizeof(ubo));
+    vkUnmapMemory(device, uniformBuffersMemory[currentImage]);
+}
+
+void VulkanContext::updateLightBuffer(uint32_t currentImage, const std::vector<RenderObject>& sceneObjects) {
+    LightBufferObject lightData{};
+    constexpr float deg2rad = 0.01745329251f;
+
+    int count = 0;
+    for (const auto& obj : sceneObjects) {
+        // Uniform scale estimate from the first basis column for light radius
+        float sx = std::sqrt(
+            obj.transform.m[0] * obj.transform.m[0] +
+            obj.transform.m[1] * obj.transform.m[1] +
+            obj.transform.m[2] * obj.transform.m[2]
+        );
+        float scaleFactor = (sx > 1e-4f) ? sx : 1.0f;
+
+        for (const auto& spawn : importedLights) {
+            if (spawn.meshID != obj.meshID) continue;
+            if (count >= 100) break;
+
+            const auto& lgt = spawn.light;
+            Vector4 worldPos = obj.transform * Vector4(spawn.x, spawn.y, spawn.z, 1.0f);
+            Vector4 worldDir = obj.transform * Vector4(lgt.dirX, lgt.dirY, lgt.dirZ, 0.0f);
+            if (worldDir.lengthSquared() > 1e-6f) {
+                worldDir = worldDir.normalize();
+            }
+            else {
+                worldDir = Vector4(0.0f, -1.0f, 0.0f, 0.0f);
+            }
+
+            float typeW = (lgt.type == LightType::Spot) ? 1.0f : 0.0f;
+            float cosInner = std::cos(lgt.innerConeDeg * deg2rad);
+            float cosOuter = std::cos(lgt.outerConeDeg * deg2rad);
+            float shadowSlot = (count < static_cast<int>(MAX_POINT_SHADOW_LIGHTS)) ? static_cast<float>(count) : -1.0f;
+
+            lightData.lights[count].positionAndType = Vector4(worldPos.x, worldPos.y, worldPos.z, typeW);
+            lightData.lights[count].colorAndIntensity = Vector4(lgt.r, lgt.g, lgt.b, lgt.intensity);
+            lightData.lights[count].directionAndInnerCone = Vector4(worldDir.x, worldDir.y, worldDir.z, cosInner);
+            lightData.lights[count].params = Vector4(lgt.radius * scaleFactor, cosOuter, shadowSlot, 0.0f);
+            ++count;
+        }
+    }
+
+    lightData.activeLightCount = count;
+
+    void* data = nullptr;
+    vkMapMemory(device, lightBuffersMemory[currentImage], 0, sizeof(LightBufferObject), 0, &data);
+    memcpy(data, &lightData, sizeof(LightBufferObject));
+    vkUnmapMemory(device, lightBuffersMemory[currentImage]);
+}
+
+void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex, const std::vector<RenderObject>& sceneObjects, const Matrix4x4& viewProj) {
     VkCommandBufferBeginInfo beginInfo{};
     beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 
@@ -797,6 +786,51 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
         throw std::runtime_error("failed to begin recording command buffer!");
     }
 
+    static std::unordered_map<uint32_t, std::vector<InstanceData>> batchedInstances;
+    static std::vector<InstanceData> flatInstanceBuffer;
+
+    for (auto& pair : batchedInstances) {
+        pair.second.clear();
+    }
+    flatInstanceBuffer.clear();
+
+    for (const auto& obj : sceneObjects) {
+        InstanceData inst{};
+        inst.modelMatrix = obj.transform;
+        inst.textureIndex = 0;
+        batchedInstances[obj.meshID].push_back(inst);
+    }
+
+    flatInstanceBuffer.reserve(sceneObjects.size());
+    for (const auto& pair : batchedInstances) {
+        flatInstanceBuffer.insert(flatInstanceBuffer.end(), pair.second.begin(), pair.second.end());
+    }
+
+    if (!flatInstanceBuffer.empty()) {
+        size_t dataSize = flatInstanceBuffer.size() * sizeof(InstanceData);
+        size_t maxCapacity = 50000 * sizeof(InstanceData);
+
+        if (dataSize > maxCapacity) {
+            std::cout << "WARNING: Capping instances to fit VRAM." << std::endl;
+            dataSize = maxCapacity;
+        }
+
+        if (instanceBuffersMapped[imageIndex] == nullptr) {
+            std::cout << "CRITICAL ERROR: instanceBuffersMapped[" << imageIndex << "] is NULL!" << std::endl;
+            if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
+                throw std::runtime_error("failed to end recording command buffer!");
+            }
+            return;
+        }
+
+        memcpy(instanceBuffersMapped[imageIndex], flatInstanceBuffer.data(), dataSize);
+    }
+
+    // 1. Directional & Cached Point Shadow Depth Passes
+    recordShadowPass(commandBuffer, imageIndex, batchedInstances);
+    recordPointShadowPass(commandBuffer, imageIndex, sceneObjects, batchedInstances);
+
+    // 2. Main Scene Render Pass
     VkRenderPassBeginInfo renderPassInfo{};
     renderPassInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     renderPassInfo.renderPass = renderPass;
@@ -819,6 +853,7 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
     else {
         graphicsPipeline->bind(commandBuffer);
     }
+
     VkViewport viewport{ 0.0f, 0.0f, (float)swapChainExtent.width, (float)swapChainExtent.height, 0.0f, 1.0f };
     vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
 
@@ -834,59 +869,31 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
         uint32_t emissiveIndex;
         uint32_t aoIndex;
         uint32_t normalIndex;
+        uint32_t metallicRoughnessIndex;
+        float metallicFactor;
+        float roughnessFactor;
+        uint32_t alphaMode;
+        float alphaCutoff;
     };
 
-    // 1. Declare static vectors to stop heap thrashing
-    static std::unordered_map<uint32_t, std::vector<InstanceData>> batchedInstances;
-    static std::vector<InstanceData> flatInstanceBuffer;
+    const float* vm = currentViewMatrix.m;
+    float camX = -(vm[0] * vm[12] + vm[1] * vm[13] + vm[2] * vm[14]);
+    float camY = -(vm[4] * vm[12] + vm[5] * vm[13] + vm[6] * vm[14]);
+    float camZ = -(vm[8] * vm[12] + vm[9] * vm[13] + vm[10] * vm[14]);
 
-    // 2. Clear out the previous frame without losing the allocated memory capacity
-    for (auto& pair : batchedInstances) {
-        pair.second.clear();
-    }
-    flatInstanceBuffer.clear();
+    Vector4 frustumPlanes[6];
+    extractFrustumPlanes(viewProj, frustumPlanes);
 
-    // 3. Group instances by mesh ID
-    for (const auto& obj : sceneObjects) {
-        batchedInstances[obj.meshID].push_back({
-            obj.transform,
-            0,
-            {0.0f, 0.0f, 0.0f}
-            });
-    }
+    struct TransparentDrawItem {
+        uint32_t meshID;
+        uint32_t subMeshIndex;
+        uint32_t globalInstanceIndex;
+        float distSq;
+    };
+    static std::vector<TransparentDrawItem> transparentItems;
+    transparentItems.clear();
 
-    // 4. Flatten the map into a single array
-    flatInstanceBuffer.reserve(sceneObjects.size());
-    for (const auto& pair : batchedInstances) {
-        flatInstanceBuffer.insert(flatInstanceBuffer.end(), pair.second.begin(), pair.second.end());
-    }
-
-    // 5. Copy safely to the GPU
-    if (!flatInstanceBuffer.empty()) {
-        size_t dataSize = flatInstanceBuffer.size() * sizeof(InstanceData);
-        size_t maxCapacity = 50000 * sizeof(InstanceData);
-
-        if (dataSize > maxCapacity) {
-            std::cout << "WARNING: Capping instances to fit VRAM." << std::endl;
-            dataSize = maxCapacity;
-        }
-
-        // Failsafe: If the pointer is null, DO NOT ATTEMPT TO COPY
-        if (instanceBuffersMapped[imageIndex] == nullptr) {
-            std::cout << "CRITICAL ERROR: instanceBuffersMapped[" << imageIndex << "] is NULL!" << std::endl;
-            vkCmdEndRenderPass(commandBuffer);
-            if (vkEndCommandBuffer(commandBuffer) != VK_SUCCESS) {
-                throw std::runtime_error("failed to end recording command buffer!");
-            }
-            return;
-        }
-
-        memcpy(instanceBuffersMapped[imageIndex], flatInstanceBuffer.data(), dataSize);
-    }
-
-    uint32_t currentInstanceOffset = 0;
-
-    // 6. Draw the batched instances
+    uint32_t instanceOffset = 0;
     for (const auto& pair : batchedInstances) {
         uint32_t meshID = pair.first;
         const auto& instances = pair.second;
@@ -896,7 +903,6 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
         VulkanMesh& mesh = loadedMeshes[meshID];
         uint32_t instanceCount = static_cast<uint32_t>(instances.size());
 
-        // Skip if this mesh has no active instances this frame
         if (instanceCount == 0) continue;
 
         VkBuffer vertexBuffers[] = { mesh.vertexBuffer };
@@ -904,54 +910,107 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
         vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
         vkCmdBindIndexBuffer(commandBuffer, mesh.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
 
-        for (const auto& subMesh : mesh.subMeshes) {
+        for (uint32_t s = 0; s < static_cast<uint32_t>(mesh.subMeshes.size()); ++s) {
+            const auto& subMesh = mesh.subMeshes[s];
+
+            if (subMesh.alphaMode == 2) {
+                Vector4 localCenter(
+                    0.5f * (subMesh.bounds.minBounds.x + subMesh.bounds.maxBounds.x),
+                    0.5f * (subMesh.bounds.minBounds.y + subMesh.bounds.maxBounds.y),
+                    0.5f * (subMesh.bounds.minBounds.z + subMesh.bounds.maxBounds.z),
+                    1.0f
+                );
+
+                for (uint32_t inst = 0; inst < instanceCount; ++inst) {
+                    if (instanceCount == 1 && !isBoxInFrustum(subMesh.bounds, instances[inst].modelMatrix, frustumPlanes)) {
+                        continue;
+                    }
+                    Vector4 worldCenter = instances[inst].modelMatrix * localCenter;
+                    float dx = worldCenter.x - camX;
+                    float dy = worldCenter.y - camY;
+                    float dz = worldCenter.z - camZ;
+                    float dSq = dx * dx + dy * dy + dz * dz;
+
+                    transparentItems.push_back({
+                        meshID,
+                        s,
+                        instanceOffset + inst,
+                        dSq
+                        });
+                }
+                continue;
+            }
+
+            if (instanceCount == 1 && !isBoxInFrustum(subMesh.bounds, instances[0].modelMatrix, frustumPlanes)) {
+                continue;
+            }
+
             PushConstantData pushData{};
             pushData.modelMatrix = Matrix4x4();
+            pushData.textureIndex = (subMesh.textureIndex >= 1024) ? 0 : subMesh.textureIndex;
+            pushData.emissiveIndex = (subMesh.emissiveIndex >= 1024) ? 0 : subMesh.emissiveIndex;
+            pushData.aoIndex = (subMesh.aoIndex >= 1024) ? 0 : subMesh.aoIndex;
+            pushData.normalIndex = (subMesh.normalIndex >= 1024) ? 0 : subMesh.normalIndex;
+            pushData.metallicRoughnessIndex = (subMesh.metallicRoughnessIndex >= 1024) ? 0 : subMesh.metallicRoughnessIndex;
+            pushData.metallicFactor = subMesh.metallicFactor;
+            pushData.roughnessFactor = subMesh.roughnessFactor;
+            pushData.alphaMode = static_cast<uint32_t>(std::max(0, subMesh.alphaMode));
+            pushData.alphaCutoff = subMesh.alphaCutoff;
 
-            // 1. Safely route the Base Texture Index
-            if (subMesh.textureIndex >= 1024) {
-                pushData.textureIndex = 0; // Route safe to the dummy pixel
-            }
-            else {
-                pushData.textureIndex = subMesh.textureIndex;
-            }
-
-            // 2. Safely route the Emissive (Glow) Index
-            if (subMesh.emissiveIndex >= 1024) {
-                pushData.emissiveIndex = 0;
-            }
-            else {
-                pushData.emissiveIndex = subMesh.emissiveIndex;
-            }
-
-            // 3. Safely route the Ambient Occlusion (AO) Index
-            if (subMesh.aoIndex >= 1024) {
-                pushData.aoIndex = 0;
-            }
-            else {
-                pushData.aoIndex = subMesh.aoIndex;
-            }
-
-            // 4. Safely route the Normal (Bump) Index
-            if (subMesh.normalIndex >= 1024) {
-                pushData.normalIndex = 0;
-            }
-            else {
-                pushData.normalIndex = subMesh.normalIndex;
-            }
-
-            // 5. Push all 80 bytes to the GPU
             vkCmdPushConstants(commandBuffer, graphicsPipeline->getLayout(),
                 VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                 0, sizeof(PushConstantData), &pushData);
 
-            vkCmdDrawIndexed(commandBuffer, subMesh.indexCount, instanceCount, subMesh.startIndex, 0, currentInstanceOffset);
+            vkCmdDrawIndexed(commandBuffer, subMesh.indexCount, instanceCount, subMesh.startIndex, 0, instanceOffset);
         }
 
-        currentInstanceOffset += instanceCount;
+        instanceOffset += instanceCount;
     }
 
-    // 7. Draw UI and End Pass
+    if (!useWireframe && transparentPipeline && !transparentItems.empty()) {
+        std::sort(transparentItems.begin(), transparentItems.end(),
+            [](const TransparentDrawItem& a, const TransparentDrawItem& b) {
+                return a.distSq > b.distSq;
+            });
+
+        transparentPipeline->bind(commandBuffer);
+        vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, transparentPipeline->getLayout(), 0, 1, &activeSet, 0, nullptr);
+
+        uint32_t boundMeshID = UINT32_MAX;
+        for (const auto& item : transparentItems) {
+            if (item.meshID >= loadedMeshes.size()) continue;
+            VulkanMesh& mesh = loadedMeshes[item.meshID];
+            if (item.subMeshIndex >= mesh.subMeshes.size()) continue;
+            const auto& subMesh = mesh.subMeshes[item.subMeshIndex];
+
+            if (item.meshID != boundMeshID) {
+                VkBuffer vertexBuffers[] = { mesh.vertexBuffer };
+                VkDeviceSize offsets[] = { 0 };
+                vkCmdBindVertexBuffers(commandBuffer, 0, 1, vertexBuffers, offsets);
+                vkCmdBindIndexBuffer(commandBuffer, mesh.indexBuffer, 0, VK_INDEX_TYPE_UINT32);
+                boundMeshID = item.meshID;
+            }
+
+            PushConstantData pushData{};
+            pushData.modelMatrix = Matrix4x4();
+            pushData.textureIndex = (subMesh.textureIndex >= 1024) ? 0 : subMesh.textureIndex;
+            pushData.emissiveIndex = (subMesh.emissiveIndex >= 1024) ? 0 : subMesh.emissiveIndex;
+            pushData.aoIndex = (subMesh.aoIndex >= 1024) ? 0 : subMesh.aoIndex;
+            pushData.normalIndex = (subMesh.normalIndex >= 1024) ? 0 : subMesh.normalIndex;
+            pushData.metallicRoughnessIndex = (subMesh.metallicRoughnessIndex >= 1024) ? 0 : subMesh.metallicRoughnessIndex;
+            pushData.metallicFactor = subMesh.metallicFactor;
+            pushData.roughnessFactor = subMesh.roughnessFactor;
+            pushData.alphaMode = static_cast<uint32_t>(std::max(0, subMesh.alphaMode));
+            pushData.alphaCutoff = subMesh.alphaCutoff;
+
+            vkCmdPushConstants(commandBuffer, transparentPipeline->getLayout(),
+                VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                0, sizeof(PushConstantData), &pushData);
+
+            vkCmdDrawIndexed(commandBuffer, subMesh.indexCount, 1, subMesh.startIndex, 0, item.globalInstanceIndex);
+        }
+    }
+
     ImGui_ImplVulkan_RenderDrawData(ImGui::GetDrawData(), commandBuffer);
 
     vkCmdEndRenderPass(commandBuffer);
@@ -964,7 +1023,6 @@ void VulkanContext::recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t 
 void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const std::vector<RenderObject>& sceneObjects) {
     vkWaitForFences(device, 1, &inFlightFences[currentFrame], VK_TRUE, UINT64_MAX);
 
-    // --- 2. BUILD YOUR SETTINGS MENU ---
     ImGui::Begin("Engine Settings");
     ImGui::Text("Performance");
     ImGui::Text("Application average %.3f ms/frame (%.1f FPS)", 1000.0f / ImGui::GetIO().Framerate, ImGui::GetIO().Framerate);
@@ -975,19 +1033,30 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
     }
     ImGui::Checkbox("Wireframe Mode", &useWireframe);
 
+    const char* texCaps[] = { "512", "1024", "2048", "4096" };
+    const uint32_t texCapValues[] = { 512, 1024, 2048, 4096 };
+    int currentCapIdx = 2;
+    for (int i = 0; i < 4; ++i) {
+        if (texCapValues[i] == maxTextureSize) {
+            currentCapIdx = i;
+            break;
+        }
+    }
+
+    if (ImGui::Combo("Max Texture Size", &currentCapIdx, texCaps, 4)) {
+        reloadTexturesWithCap(texCapValues[currentCapIdx]);
+    }
+
     if (ImGui::Checkbox("V-Sync (Limit FPS)", &useVSync)) {
         vkDeviceWaitIdle(device);
-        recreateSwapChain(); // Rebuilds the presentation engine
+        recreateSwapChain();
     }
 
     if (ImGui::Checkbox("Backface Culling", &enableCulling)) {
-        rebuildPipelines(); // Recompiles the shaders instantly
+        rebuildPipelines();
     }
 
-    // --- LIVE MESH SWAPPING UI ---
-
     if (!availableMeshes.empty()) {
-        // 1. The Dropdown
         const char* previewValue = availableMeshes[currentMeshIndex].c_str();
         if (ImGui::BeginCombo("Select Mesh", previewValue)) {
             for (int i = 0; i < availableMeshes.size(); i++) {
@@ -995,8 +1064,6 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
                 if (ImGui::Selectable(availableMeshes[i].c_str(), isSelected)) {
                     if (currentMeshIndex != i) {
                         currentMeshIndex = i;
-
-                        // VERY IMPORTANT: Halt the GPU before swapping out its memory!
                         vkDeviceWaitIdle(device);
                     }
                 }
@@ -1008,7 +1075,6 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
 
     ImGui::End();
 
-    // --- 3. BAKE THE DRAW DATA ---
     ImGui::Render();
 
     uint32_t imageIndex;
@@ -1026,8 +1092,14 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
     vkResetFences(device, 1, &inFlightFences[currentFrame]);
 
     vkResetCommandBuffer(commandBuffers[currentFrame], 0);
-    recordCommandBuffer(commandBuffers[currentFrame], imageIndex, sceneObjects);
+    currentViewMatrix = viewMatrix;
     updateUniformBuffer(imageIndex, viewMatrix, currentMeshScale);
+    updateLightBuffer(imageIndex, sceneObjects);
+
+    float aspect = swapChainExtent.width / (float)swapChainExtent.height;
+    Matrix4x4 proj = Matrix4x4::Perspective(0.7853f, aspect, 0.1f, 1000.0f);
+    Matrix4x4 viewProj = proj * viewMatrix;
+    recordCommandBuffer(commandBuffers[currentFrame], imageIndex, sceneObjects, viewProj);
 
     VkSubmitInfo submitInfo{};
     submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1046,7 +1118,7 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
     submitInfo.pSignalSemaphores = signalSemaphores;
 
     if (vkQueueSubmit(graphicsQueue, 1, &submitInfo, inFlightFences[currentFrame]) != VK_SUCCESS) {
-                    throw std::runtime_error("failed to submit draw command buffer!");
+        throw std::runtime_error("failed to submit draw command buffer!");
     }
 
     VkPresentInfoKHR presentInfo{};
@@ -1071,7 +1143,6 @@ void VulkanContext::drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const
 void VulkanContext::scanAssetsFolder() {
     availableMeshes.clear();
 
-    // UPDATED: Now uses relative path!
     std::string assetDir = "Assets/";
 
     if (std::filesystem::exists(assetDir)) {
@@ -1086,283 +1157,10 @@ void VulkanContext::scanAssetsFolder() {
     }
 }
 
-void VulkanContext::cleanupVertexBuffer() {
-    // Safely destroy the old buffer before creating a new one
-    if (vertexBuffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(device, vertexBuffer, nullptr);
-        vertexBuffer = VK_NULL_HANDLE;
-    }
-    if (vertexBufferMemory != VK_NULL_HANDLE) {
-        vkFreeMemory(device, vertexBufferMemory, nullptr);
-        vertexBufferMemory = VK_NULL_HANDLE;
-    }
-}
-
-uint32_t VulkanContext::uploadMesh(const std::string& filename) {
-    std::string assetDir = "Assets/";
-    std::string fullPath = assetDir + filename;
-
-    // Load without applying a hardcoded scale! Scale is handled by the ECS now.
-    ModelData model = loadModel(fullPath, 1.0f);
-
-    if (model.vertices.empty() || model.indices.empty()) {
-        std::cout << "Warning: Model " << filename << " is empty. Returning default." << std::endl;
-        return 0; // Return the first loaded mesh as a failsafe
-    }
-
-    VulkanMesh newMesh{};
-    newMesh.indexCount = static_cast<uint32_t>(model.indices.size());
-    newMesh.subMeshes = model.subMeshes;
-
-    // 1. Create and map Vertex Buffer
-    VkDeviceSize vBufferSize = sizeof(model.vertices[0]) * model.vertices.size();
-    createBuffer(vBufferSize, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        newMesh.vertexBuffer, newMesh.vertexMemory);
-
-    void* vData;
-    vkMapMemory(device, newMesh.vertexMemory, 0, vBufferSize, 0, &vData);
-    memcpy(vData, model.vertices.data(), (size_t)vBufferSize);
-    vkUnmapMemory(device, newMesh.vertexMemory);
-
-    // 2. Create and map Index Buffer
-    VkDeviceSize iBufferSize = sizeof(model.indices[0]) * model.indices.size();
-    createBuffer(iBufferSize, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        newMesh.indexBuffer, newMesh.indexMemory);
-
-    void* iData;
-    vkMapMemory(device, newMesh.indexMemory, 0, iBufferSize, 0, &iData);
-    memcpy(iData, model.indices.data(), (size_t)iBufferSize);
-    vkUnmapMemory(device, newMesh.indexMemory);
-
-    // --- THE MISSING LINK: TEXTURES & DESCRIPTORS ---
-    bool rebuildDescriptors = false;
-
-    // 1. Capture the global offset BEFORE adding new textures!
-    uint32_t globalTextureOffset = static_cast<uint32_t>(textureImageViews.size());
-
-    // 2. Upload the textures from this specific model
-    for (auto& tex : model.textures) {
-        createTextureImage(tex.pixels, tex.width, tex.height);
-        rebuildDescriptors = true;
-    }
-
-    // 3. Failsafe: Make a dummy pixel if VRAM is completely empty
-    if (textureImageViews.empty()) {
-        createTextureImage(nullptr, 1, 1);
-        rebuildDescriptors = true;
-    }
-
-    // 4. FIX TRAP 2: Shift the sub-mesh texture indices to match global VRAM!
-    for (auto& subMesh : newMesh.subMeshes) {
-        if (subMesh.textureIndex == UINT32_MAX) {
-            // This part has no texture! Point it directly to our 1x1 dummy pixel at index 0.
-            subMesh.textureIndex = 0;
-        }
-        else {
-            // This part has a valid texture! Shift it by the global offset.
-            subMesh.textureIndex += globalTextureOffset;
-        }
-
-        if (subMesh.emissiveIndex == UINT32_MAX) {
-            subMesh.emissiveIndex = 0; // Route to white dummy pixel
-        }
-        else {
-            subMesh.emissiveIndex += globalTextureOffset;
-        }
-
-        if (subMesh.aoIndex == UINT32_MAX) {
-            subMesh.aoIndex = 0;
-        }
-        else {
-            subMesh.aoIndex += globalTextureOffset;
-        }
-
-        if (subMesh.normalIndex == UINT32_MAX) {
-            subMesh.normalIndex = 0;
-        }
-        else {
-            subMesh.normalIndex += globalTextureOffset;
-        }
-    }
-
-    // 5. Rebuild descriptors safely
-    if (rebuildDescriptors || textureSampler == VK_NULL_HANDLE) {
-        vkDeviceWaitIdle(device); // MUST halt GPU before changing memory
-
-        if (textureSampler == VK_NULL_HANDLE) {
-            createTextureSampler();
-        }
-
-
-        // FIX TRAP 3: Enforce a strict ceiling so large models don't crash the engine!
-        const size_t MAX_SHADER_TEXTURES = 1024; // This must match your shader.frag array limit
-        std::vector<VkImageView> paddedViews = textureImageViews;
-
-        // If the Porsche pushes us over 100, chop off the excess to save the GPU
-        if (paddedViews.size() > MAX_SHADER_TEXTURES) {
-            std::cout << "CRITICAL WARNING: Loaded more than " << MAX_SHADER_TEXTURES
-                << " textures! Truncating array to prevent GPU crash." << std::endl;
-            paddedViews.resize(MAX_SHADER_TEXTURES);
-        }
-
-        // If we are under 100, pad it up
-        while (paddedViews.size() < MAX_SHADER_TEXTURES) {
-            paddedViews.push_back(paddedViews[0]);
-        }
-
-        descriptors = std::make_unique<Descriptors>(
-            device,
-            activeImageCount,
-            uniformBuffers.data(),
-            sizeof(UniformBufferObject),
-            lightBuffers.data(),
-            sizeof(LightBufferObject),
-            instanceBuffers.data(),        
-            sizeof(InstanceData) * 50000,  
-            paddedViews,                 
-            textureSampler                 
-        );
-
-        rebuildPipelines(); // Inform the graphics pipeline of the new layout
-    }
-
-    // Store it in the warehouse and return its ID
-    uint32_t meshID = static_cast<uint32_t>(loadedMeshes.size());
-    loadedMeshes.push_back(newMesh);
-
-    std::cout << "Asset Manager safely warehoused: " << filename << " at ID " << meshID << std::endl;
-    return meshID;
-}
-
-void VulkanContext::createUniformBuffers() {
-    VkDeviceSize bufferSize = sizeof(UniformBufferObject);
-    VkDeviceSize lightBufferSize = sizeof(LightBufferObject);
-    VkDeviceSize instanceBufferSize = sizeof(InstanceData) * 50000; // Capacity for 50k entities
-    for (unsigned int i = 0; i < activeImageCount; i++) {
-        createBuffer(bufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            uniformBuffers[i], uniformBuffersMemory[i]);
-
-        createBuffer(lightBufferSize, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            lightBuffers[i], lightBuffersMemory[i]);
-
-        createBuffer(instanceBufferSize,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-            instanceBuffers[i],
-            instanceBuffersMemory[i]);
-
-        vkMapMemory(device, instanceBuffersMemory[i], 0, instanceBufferSize, 0, &instanceBuffersMapped[i]);
-
-        // === FIXED: Added missing persistent cleanup hooks for active swapchain instances ===
-        deletionQueue.push_back([this, i]() {
-            vkDestroyBuffer(device, uniformBuffers[i], nullptr);
-            vkFreeMemory(device, uniformBuffersMemory[i], nullptr);
-            vkDestroyBuffer(device, lightBuffers[i], nullptr);
-            vkFreeMemory(device, lightBuffersMemory[i], nullptr);
-            vkDestroyBuffer(device, instanceBuffers[i], nullptr);
-            vkFreeMemory(device, instanceBuffersMemory[i], nullptr);
-            });
-    }
-}
-
-void VulkanContext::updateUniformBuffer(uint32_t currentImage, const Matrix4x4& viewMatrix, float modelScale) {
-    static auto startTime = std::chrono::high_resolution_clock::now();
-    auto currentTime = std::chrono::high_resolution_clock::now();
-
-    float time = std::chrono::duration<float, std::chrono::seconds::period>(currentTime - startTime).count();
-
-    UniformBufferObject ubo{};
-
-    ubo.view = viewMatrix;
-
-    float aspect = swapChainExtent.width / (float)swapChainExtent.height;
-    ubo.projection = Matrix4x4::Perspective(0.7853f, aspect, 0.1f, 1000.0f);
-
-    void* data;
-    vkMapMemory(device, uniformBuffersMemory[currentImage], 0, sizeof(ubo), 0, &data);
-    memcpy(data, &ubo, sizeof(ubo));
-    vkUnmapMemory(device, uniformBuffersMemory[currentImage]);
-}
-
-void VulkanContext::createImageViews() {
-    for (uint32_t i = 0; i < activeImageCount; i++) {
-        swapChainImageViews[i] = createImageView(swapChainImages[i], swapChainImageFormat, VK_IMAGE_ASPECT_COLOR_BIT);
-    }
-}
-
-void VulkanContext::cleanupSwapChain() {
-    if (depthImageView != VK_NULL_HANDLE) vkDestroyImageView(device, depthImageView, nullptr);
-    if (depthImage != VK_NULL_HANDLE) vkDestroyImage(device, depthImage, nullptr);
-    if (depthImageMemory != VK_NULL_HANDLE) vkFreeMemory(device, depthImageMemory, nullptr);
-
-    for (uint32_t i = 0; i < activeImageCount; i++) {
-        if (swapChainFramebuffers[i] != VK_NULL_HANDLE) vkDestroyFramebuffer(device, swapChainFramebuffers[i], nullptr);
-        if (swapChainImageViews[i] != VK_NULL_HANDLE) vkDestroyImageView(device, swapChainImageViews[i], nullptr);
-    }
-    if (swapChain != VK_NULL_HANDLE) vkDestroySwapchainKHR(device, swapChain, nullptr);
-}
-
-void VulkanContext::createIndexBuffer(const std::vector<uint32_t>& indices) {
-    currentIndexCount = static_cast<uint32_t>(indices.size());
-    VkDeviceSize bufferSize = sizeof(indices[0]) * indices.size();
-
-    // Create buffer with INDEX_BUFFER usage flag
-    createBuffer(
-        bufferSize,
-        VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-        indexBuffer,
-        indexBufferMemory
-    );
-
-    void* data;
-    vkMapMemory(device, indexBufferMemory, 0, bufferSize, 0, &data);
-    memcpy(data, indices.data(), (size_t)bufferSize);
-    vkUnmapMemory(device, indexBufferMemory);
-}
-
-void VulkanContext::cleanupIndexBuffer() {
-    if (indexBuffer != VK_NULL_HANDLE) {
-        vkDestroyBuffer(device, indexBuffer, nullptr);
-        indexBuffer = VK_NULL_HANDLE;
-    }
-    if (indexBufferMemory != VK_NULL_HANDLE) {
-        vkFreeMemory(device, indexBufferMemory, nullptr);
-        indexBufferMemory = VK_NULL_HANDLE;
-    }
-    currentIndexCount = 0;
-}
-
-void VulkanContext::recreateSwapChain() {
-    RECT rect;
-    GetClientRect(windowHandle, &rect);
-    int width = rect.right - rect.left;
-    int height = rect.bottom - rect.top;
-
-    while (width == 0 || height == 0) {
-        MSG msg;
-        if (GetMessage(&msg, nullptr, 0, 0)) {
-            TranslateMessage(&msg);
-            DispatchMessage(&msg);
-        }
-        GetClientRect(windowHandle, &rect);
-        width = rect.right - rect.left;
-        height = rect.bottom - rect.top;
-        height = rect.bottom - rect.top;
-    }
-
-    vkDeviceWaitIdle(device);
-
-    cleanupSwapChain();
-
-    initSwapChain();
-    createImageViews();
-    createDepthResources();
-    createFramebuffers();
+void VulkanContext::beginUI() {
+    ImGui_ImplVulkan_NewFrame();
+    ImGui_ImplWin32_NewFrame();
+    ImGui::NewFrame();
 }
 
 void VulkanContext::createImGuiDescriptorPool() {
@@ -1395,18 +1193,12 @@ void VulkanContext::createImGuiDescriptorPool() {
 }
 
 void VulkanContext::initImGui() {
-    // 1. Setup Dear ImGui context
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO(); (void)io;
 
-    // Enable Keyboard Controls
     io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
-
-    // 2. Setup Dear ImGui style (Dark mode is the standard!)
     ImGui::StyleColorsDark();
-
-    // 3. Setup Platform/Renderer backends
     ImGui_ImplWin32_Init(windowHandle);
 
     ImGui_ImplVulkan_InitInfo init_info = {};
@@ -1422,14 +1214,13 @@ void VulkanContext::initImGui() {
     init_info.DescriptorPool = imguiPool;
     init_info.MinImageCount = activeImageCount;
     init_info.ImageCount = activeImageCount;
-    init_info.UseDynamicRendering = false; // We are using a classic RenderPass
+    init_info.UseDynamicRendering = false;
     init_info.PipelineInfoMain.RenderPass = renderPass;
     init_info.PipelineInfoMain.Subpass = 0;
     init_info.PipelineInfoMain.MSAASamples = VK_SAMPLE_COUNT_1_BIT;
 
     ImGui_ImplVulkan_Init(&init_info);
 
-    // 4. Add ImGui cleanup to your RAII deletion queue
     deletionQueue.push_back([]() {
         ImGui_ImplVulkan_Shutdown();
         ImGui_ImplWin32_Shutdown();
@@ -1437,206 +1228,43 @@ void VulkanContext::initImGui() {
         });
 }
 
-VkCommandBuffer VulkanContext::beginSingleTimeCommands() {
-    VkCommandBufferAllocateInfo allocInfo{};
-    allocInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
-    allocInfo.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-    allocInfo.commandPool = commandPool;
-    allocInfo.commandBufferCount = 1;
-
-    VkCommandBuffer commandBuffer;
-    vkAllocateCommandBuffers(device, &allocInfo, &commandBuffer);
-
-    VkCommandBufferBeginInfo beginInfo{};
-    beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
-    beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-
-    vkBeginCommandBuffer(commandBuffer, &beginInfo);
-
-    return commandBuffer;
+void VulkanContext::cleanupVertexBuffer() {
+    if (vertexBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device, vertexBuffer, nullptr);
+        vertexBuffer = VK_NULL_HANDLE;
+    }
+    if (vertexBufferMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device, vertexBufferMemory, nullptr);
+        vertexBufferMemory = VK_NULL_HANDLE;
+    }
 }
 
-void VulkanContext::endSingleTimeCommands(VkCommandBuffer commandBuffer) {
-    vkEndCommandBuffer(commandBuffer);
+void VulkanContext::createIndexBuffer(const std::vector<uint32_t>& indices) {
+    currentIndexCount = static_cast<uint32_t>(indices.size());
+    VkDeviceSize bufferSize = sizeof(indices[0]) * indices.size();
 
-    VkSubmitInfo submitInfo{};
-    submitInfo.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-    submitInfo.commandBufferCount = 1;
-    submitInfo.pCommandBuffers = &commandBuffer;
-
-    // Submit to the queue and force the CPU to wait until the GPU is done copying
-    vkQueueSubmit(graphicsQueue, 1, &submitInfo, VK_NULL_HANDLE);
-    vkQueueWaitIdle(graphicsQueue);
-
-    vkFreeCommandBuffers(device, commandPool, 1, &commandBuffer);
-}
-
-void VulkanContext::transitionImageLayout(VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout) {
-    VkCommandBuffer commandBuffer = beginSingleTimeCommands();
-
-    VkImageMemoryBarrier barrier{};
-    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
-    barrier.oldLayout = oldLayout;
-    barrier.newLayout = newLayout;
-    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    barrier.image = image;
-    barrier.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    barrier.subresourceRange.baseMipLevel = 0;
-    barrier.subresourceRange.levelCount = 1;
-    barrier.subresourceRange.baseArrayLayer = 0;
-    barrier.subresourceRange.layerCount = 1;
-
-    VkPipelineStageFlags sourceStage;
-    VkPipelineStageFlags destinationStage;
-
-    if (oldLayout == VK_IMAGE_LAYOUT_UNDEFINED && newLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL) {
-        barrier.srcAccessMask = 0;
-        barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        sourceStage = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
-        destinationStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    }
-    else if (oldLayout == VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL && newLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
-        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        sourceStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
-        destinationStage = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
-    }
-    else {
-        throw std::invalid_argument("unsupported layout transition!");
-    }
-
-    vkCmdPipelineBarrier(
-        commandBuffer,
-        sourceStage, destinationStage,
-        0,
-        0, nullptr,
-        0, nullptr,
-        1, &barrier
+    createBuffer(
+        bufferSize,
+        VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+        indexBuffer,
+        indexBufferMemory
     );
-
-    endSingleTimeCommands(commandBuffer);
-}
-
-void VulkanContext::copyBufferToImage(VkBuffer buffer, VkImage image, uint32_t width, uint32_t height) {
-    VkCommandBuffer commandBuffer = beginSingleTimeCommands();
-
-    VkBufferImageCopy region{};
-    region.bufferOffset = 0;
-    region.bufferRowLength = 0;
-    region.bufferImageHeight = 0;
-    region.imageSubresource.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-    region.imageSubresource.mipLevel = 0;
-    region.imageSubresource.baseArrayLayer = 0;
-    region.imageSubresource.layerCount = 1;
-    region.imageOffset = { 0, 0, 0 };
-    region.imageExtent = { width, height, 1 };
-
-    vkCmdCopyBufferToImage(commandBuffer, buffer, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
-
-    endSingleTimeCommands(commandBuffer);
-}
-
-void VulkanContext::createTextureImage(unsigned char* pixels, int texWidth, int texHeight) {
-    bool usingGeneratedTexture = false;
-
-    // Failsafe: If the pixels are null, generate the emergency magenta pixel
-    if (!pixels) {
-        std::cout << "CRITICAL: glTF texture missing! Generating emergency white pixel." << std::endl;
-        texWidth = 1;
-        texHeight = 1;
-        pixels = new stbi_uc[4]{ 255, 255, 255, 255 };
-        usingGeneratedTexture = true;
-    }
-
-    VkDeviceSize imageSize = texWidth * texHeight * 4;
-
-    VkBuffer stagingBuffer;
-    VkDeviceMemory stagingBufferMemory;
-    createBuffer(imageSize, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, stagingBuffer, stagingBufferMemory);
 
     void* data;
-    vkMapMemory(device, stagingBufferMemory, 0, imageSize, 0, &data);
-    memcpy(data, pixels, static_cast<size_t>(imageSize));
-    vkUnmapMemory(device, stagingBufferMemory);
-
-    // Free the pixels from RAM since they are safely in the staging buffer
-    if (usingGeneratedTexture) {
-        delete[] pixels;
-    }
-    else {
-        stbi_image_free(pixels);
-    }
-
-    VkImage newImage;
-    VkDeviceMemory newMemory;
-
-    createImage(
-        texWidth, texHeight,
-        VK_FORMAT_R8G8B8A8_SRGB,
-        VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
-        VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-        newImage,
-        newMemory
-    );
-
-    transitionImageLayout(newImage, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-    copyBufferToImage(stagingBuffer, newImage, static_cast<uint32_t>(texWidth), static_cast<uint32_t>(texHeight));
-    transitionImageLayout(newImage, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-
-    vkDestroyBuffer(device, stagingBuffer, nullptr);
-    vkFreeMemory(device, stagingBufferMemory, nullptr);
-
-    textureImages.push_back(newImage);
-    textureImageMemories.push_back(newMemory);
-    textureImageViews.push_back(createImageView(newImage, VK_FORMAT_R8G8B8A8_SRGB, VK_IMAGE_ASPECT_COLOR_BIT));
-
-    std::cout << "Successfully moved glTF texture to VRAM." << std::endl;
+    vkMapMemory(device, indexBufferMemory, 0, bufferSize, 0, &data);
+    memcpy(data, indices.data(), (size_t)bufferSize);
+    vkUnmapMemory(device, indexBufferMemory);
 }
 
-void VulkanContext::cleanupTexture() {
-    if (textureSampler != VK_NULL_HANDLE) {
-        vkDestroySampler(device, textureSampler, nullptr);
-        textureSampler = VK_NULL_HANDLE;
+void VulkanContext::cleanupIndexBuffer() {
+    if (indexBuffer != VK_NULL_HANDLE) {
+        vkDestroyBuffer(device, indexBuffer, nullptr);
+        indexBuffer = VK_NULL_HANDLE;
     }
-
-    for (auto imageView : textureImageViews) {
-        vkDestroyImageView(device, imageView, nullptr);
+    if (indexBufferMemory != VK_NULL_HANDLE) {
+        vkFreeMemory(device, indexBufferMemory, nullptr);
+        indexBufferMemory = VK_NULL_HANDLE;
     }
-    textureImageViews.clear();
-
-    for (auto image : textureImages) {
-        vkDestroyImage(device, image, nullptr);
-    }
-    textureImages.clear();
-
-    for (auto memory : textureImageMemories) {
-        vkFreeMemory(device, memory, nullptr);
-    }
-    textureImageMemories.clear();
-}
-
-void VulkanContext::createTextureSampler() {
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(physicalDevice, &properties);
-
-    VkSamplerCreateInfo samplerInfo{};
-    samplerInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
-    samplerInfo.magFilter = VK_FILTER_LINEAR;
-    samplerInfo.minFilter = VK_FILTER_LINEAR;
-    samplerInfo.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-    samplerInfo.anisotropyEnable = VK_TRUE;
-    samplerInfo.maxAnisotropy = properties.limits.maxSamplerAnisotropy;
-    samplerInfo.borderColor = VK_BORDER_COLOR_INT_OPAQUE_BLACK;
-    samplerInfo.unnormalizedCoordinates = VK_FALSE;
-    samplerInfo.compareEnable = VK_FALSE;
-    samplerInfo.compareOp = VK_COMPARE_OP_ALWAYS;
-    samplerInfo.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
-
-    if (vkCreateSampler(device, &samplerInfo, nullptr, &textureSampler) != VK_SUCCESS) {
-        throw std::runtime_error("failed to create texture sampler!");
-    }
+    currentIndexCount = 0;
 }

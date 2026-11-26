@@ -1,6 +1,7 @@
 #pragma once
 #include "Types.h"
 #include "../../math/Matrix4x4.h"
+#include "../../math/Vector4.h"
 
 // 1. Spatial Data (Local space only)
 struct TransformComponent {
@@ -17,8 +18,6 @@ struct TransformComponent {
 };
 
 // 2. Hierarchy Data (The Scene Graph)
-// Implemented as an intrusive linked list to guarantee flat memory 
-// and completely avoid per-entity dynamic heap allocations.
 struct HierarchyComponent {
     Entity parent = MAX_ENTITIES;
     Entity firstChild = MAX_ENTITIES;
@@ -32,20 +31,38 @@ struct MeshComponent {
     bool isVisible = true;
 };
 
-#pragma once
-#include "Vector4.h"
-
-struct PointLight {
-    Vector4 position;
-    Vector4 color;
-
-    PointLight(Vector4 p = Vector4(0.0f, 0.0f, 0.0f, 0.0f), Vector4 c = Vector4(0.0f, 0.0f, 0.0f, 0.0f))
-        : position(p), color(c) {
-    }
+// 4. Local Point & Spot Lights
+enum class LightType : uint32_t {
+    Point = 0,
+    Spot = 1
 };
 
-struct InstanceData {
-    Matrix4x4 modelMatrix; // 64 bytes
-    uint32_t textureIndex; // 4 bytes
-    float padding[3];      // 12 bytes of padding to align to 16 bytes
+struct LocalLightComponent {
+    LightType type = LightType::Point;
+    float r = 1.0f, g = 0.85f, b = 0.65f;
+    float intensity = 15.0f;
+    float radius = 20.0f;
+    // Spot-specific parameters (in degrees; converted to cosines when uploading)
+    float dirX = 0.0f, dirY = -1.0f, dirZ = 0.0f;
+    float innerConeDeg = 25.0f;
+    float outerConeDeg = 38.0f;
+};
+
+struct LocalLightGPU {
+    // xyz = world position, w = 0.0f (point) or 1.0f (spot)
+    Vector4 positionAndType;
+    // rgb = color, a = intensity
+    Vector4 colorAndIntensity;
+    // xyz = normalized spot direction (light -> scene), w = cos(innerCone)
+    Vector4 directionAndInnerCone;
+    // x = radius, y = cos(outerCone), zw = reserved
+    Vector4 params;
+};
+
+struct LightBufferObject {
+    LocalLightGPU lights[100];
+    int activeLightCount = 0;
+    int _pad0 = 0;
+    int _pad1 = 0;
+    int _pad2 = 0;
 };

@@ -3,7 +3,7 @@
 #include <queue>
 #include "Types.h"
 #include "Components.h"
-
+#include "../renderer/Vertex.h"
 
 // ------------------------------------------------------------------
 // ECS Registry
@@ -21,7 +21,7 @@ public:
     std::vector<HierarchyComponent> hierarchies;
     std::vector<MeshComponent> meshes;
 
-    // NEW: Parallel array for point lights
+    // Parallel array for point lights
     std::vector<PointLight> pointLights;
 
     // Creates a new entity and aligns parallel arrays.
@@ -34,7 +34,6 @@ public:
             transforms[id] = TransformComponent();
             hierarchies[id] = HierarchyComponent();
             meshes[id] = MeshComponent();
-
             pointLights[id] = PointLight();
         }
         else {

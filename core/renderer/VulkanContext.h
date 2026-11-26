@@ -9,6 +9,7 @@
 #include <memory>
 #include <vector>
 #include <string>
+#include <unordered_map>
 
 // Engine component headers
 #include "Vector4.h"
@@ -17,17 +18,9 @@
 #include "Descriptors.h" 
 #include "Pipeline.h"    
 #include "../ecs/components.h"
+#include "ModelLoader.h"
 
 constexpr int MAX_SWAPCHAIN_IMAGES = 4;
-
-struct SubMesh {
-    uint32_t startIndex;
-    uint32_t indexCount;
-    uint32_t textureIndex;
-    uint32_t emissiveIndex;
-    uint32_t aoIndex;    
-    uint32_t normalIndex;  
-};
 
 struct SwapChainSupportDetails {
     VkSurfaceCapabilitiesKHR capabilities{};
@@ -49,6 +42,8 @@ struct QueueFamilyIndices {
 struct UniformBufferObject {
     Matrix4x4 view;
     Matrix4x4 projection;
+    Vector4 cameraPos;
+    Matrix4x4 lightSpaceMatrix;
 };
 
 struct PushConstantData {
@@ -72,13 +67,6 @@ struct VulkanMesh {
     std::vector<SubMesh> subMeshes;
 };
 
-struct LightBufferObject {
-    PointLight lights[100];
-    int activeLightCount;
-
-    float padding[3];
-};
-
 class Camera;
 
 class VulkanContext {
@@ -95,6 +83,11 @@ public:
     void drawFrame(const Matrix4x4& viewMatrix, Camera* camera, const std::vector<RenderObject>& sceneObjects);
     void setResizeFlag() { framebufferResized = true; }
     void beginUI();
+    void logVRAMBudget();
+
+    std::unique_ptr<Pipeline> graphicsPipeline;
+    std::unique_ptr<Pipeline> wireframePipeline;
+    std::unique_ptr<Pipeline> transparentPipeline;
 
     // Uploads a GLB to a new VRAM slot and returns its meshID
     uint32_t uploadMesh(const std::string& filename);
@@ -104,7 +97,7 @@ private:
     VkDescriptorPool imguiPool = VK_NULL_HANDLE;
     void createImGuiDescriptorPool();
     void initImGui();
-    std::unique_ptr<Pipeline> wireframePipeline;
+
     bool useWireframe = false;
     bool useVSync = true;
     bool enableCulling = false;
@@ -138,7 +131,6 @@ private:
 
     // RAII Subsystem Unique Pointers
     std::unique_ptr<Descriptors> descriptors;
-    std::unique_ptr<Pipeline> graphicsPipeline;
 
     // Depth Stencil Buffers
     VkImage depthImage;
@@ -157,8 +149,24 @@ private:
     VkDeviceMemory indexBufferMemory = VK_NULL_HANDLE;
     uint32_t currentIndexCount = 0;
 
+    Matrix4x4 currentViewMatrix;
+
     void createIndexBuffer(const std::vector<uint32_t>& indices);
     void cleanupIndexBuffer();
+    void copyBuffer(VkBuffer srcBuffer, VkBuffer dstBuffer, VkDeviceSize size);
+
+    void createImage(uint32_t width, uint32_t height, uint32_t mipLevels, VkFormat format,
+        VkImageTiling tiling, VkImageUsageFlags usage, VkMemoryPropertyFlags properties,
+        VkImage& image, VkDeviceMemory& imageMemory);
+
+    VkImageView createImageView(VkImage image, VkFormat format,
+        VkImageAspectFlags aspectFlags, uint32_t mipLevels = 1);
+
+    void transitionImageLayout(VkImage image, VkFormat format,
+        VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels = 1);
+
+    void generateMipmaps(VkImage image, VkFormat imageFormat,
+        int32_t texWidth, int32_t texHeight, uint32_t mipLevels);
 
     // Uniform Buffers
     Array<VkBuffer, MAX_SWAPCHAIN_IMAGES> uniformBuffers{};
@@ -180,6 +188,24 @@ private:
     Array<VkFence, MAX_SWAPCHAIN_IMAGES> inFlightFences{};
     size_t currentFrame = 0;
 
+    // Equirectangular HDR source (can be destroyed after cubemap generation if you want)
+    VkImage        hdrImage = VK_NULL_HANDLE;
+    VkDeviceMemory hdrImageMemory = VK_NULL_HANDLE;
+    VkImageView    hdrImageView = VK_NULL_HANDLE;
+
+    // 6-layer Environment Cubemap
+    VkImage        envCubemapImage = VK_NULL_HANDLE;
+    VkDeviceMemory envCubemapMemory = VK_NULL_HANDLE;
+    VkImageView    envCubemapView = VK_NULL_HANDLE; // VK_IMAGE_VIEW_TYPE_CUBE (for fragment shader)
+    VkImageView    envCubemapStorageView = VK_NULL_HANDLE; // VK_IMAGE_VIEW_TYPE_2D_ARRAY (for compute shader)
+    VkSampler      iblSampler = VK_NULL_HANDLE;
+
+    void loadHDREnvironment(const std::string& filename);
+    void createEnvCubemap(uint32_t size = 512);
+
+    void transitionCubemapLayout(VkImage image, VkImageLayout oldLayout, VkImageLayout newLayout, uint32_t mipLevels = 1);
+    void convertEquirectToCubemap(uint32_t size = 512);
+
     // Low-Level Internal Query Helpers
     SwapChainSupportDetails querySwapChainSupport(VkPhysicalDevice device);
     VkSurfaceFormatKHR chooseSwapSurfaceFormat(const SwapChainSupportDetails& support);
@@ -200,12 +226,66 @@ private:
     void createCommandBuffers();
     void createSyncObjects();
 
+    uint32_t maxTextureSize = 2048;
+
+    struct CachedTextureSource {
+        std::vector<unsigned char> rgbaPixels;
+        int width = 0;
+        int height = 0;
+        bool isLinear = false;
+    };
+    std::vector<CachedTextureSource> cachedTextureSources;
+
+    void reloadTexturesWithCap(uint32_t newMaxSize);
+
     std::vector<std::string> availableMeshes;
     int currentMeshIndex = 0;
     float currentMeshScale = 1.0f;
 
     void scanAssetsFolder();
     void cleanupVertexBuffer();
+
+    // Directional Shadow Map (PCF)
+    static constexpr uint32_t SHADOW_MAP_SIZE = 2048;
+    VkImage shadowImage = VK_NULL_HANDLE;
+    VkDeviceMemory shadowImageMemory = VK_NULL_HANDLE;
+    VkImageView shadowImageView = VK_NULL_HANDLE;
+    VkSampler shadowSampler = VK_NULL_HANDLE;
+    VkRenderPass shadowRenderPass = VK_NULL_HANDLE;
+    VkFramebuffer shadowFramebuffer = VK_NULL_HANDLE;
+    std::unique_ptr<Pipeline> shadowPipeline;
+    Matrix4x4 currentLightSpaceMatrix;
+
+    void updateLightBuffer(uint32_t currentImage, const std::vector<RenderObject>& sceneObjects);
+    void createShadowResources();
+    void createShadowRenderPass();
+    void createShadowFramebuffer();
+    void createShadowPipeline();
+    void recordShadowPass(VkCommandBuffer commandBuffer, uint32_t imageIndex, const std::unordered_map<uint32_t, std::vector<InstanceData>>& batchedInstances);
+    VkPipeline shadowRawPipeline = VK_NULL_HANDLE;
+    VkPipelineLayout shadowPipelineLayout = VK_NULL_HANDLE;
+
+    // Diffuse Irradiance Cubemap (32x32)
+    VkImage        irradianceImage = VK_NULL_HANDLE;
+    VkDeviceMemory irradianceMemory = VK_NULL_HANDLE;
+    VkImageView    irradianceView = VK_NULL_HANDLE; // CUBE (fragment)
+    VkImageView    irradianceStorageView = VK_NULL_HANDLE; // 2D_ARRAY (compute)
+
+    // Prefiltered Specular Cubemap (128x128, 5 mip levels)
+    static constexpr uint32_t PREFILTER_MIP_LEVELS = 5;
+    VkImage        prefilterImage = VK_NULL_HANDLE;
+    VkDeviceMemory prefilterMemory = VK_NULL_HANDLE;
+    VkImageView    prefilterView = VK_NULL_HANDLE; // CUBE, all 5 mips (fragment)
+
+    // BRDF Integration LUT (512x512, RG16F)
+    VkImage        brdfLUTImage = VK_NULL_HANDLE;
+    VkDeviceMemory brdfLUTMemory = VK_NULL_HANDLE;
+    VkImageView    brdfLUTView = VK_NULL_HANDLE; // 2D (compute + fragment)
+
+    void createIBLResources();
+    void generateIrradianceMap(uint32_t size = 32);
+    void generatePrefilteredMap(uint32_t baseSize = 128);
+    void generateBRDFLUT(uint32_t size = 512);
 
     // Texture Pipeline
     std::vector<VkImage> textureImages;
@@ -214,15 +294,41 @@ private:
     VkSampler textureSampler = VK_NULL_HANDLE;
     std::vector<SubMesh> currentSubMeshes;
 
-    void createTextureImage(unsigned char* pixels, int texWidth, int texHeight);
+    // Cached Point-Light Shadow Cubemap Array
+    static constexpr uint32_t MAX_POINT_SHADOW_LIGHTS = 24;
+    static constexpr uint32_t POINT_SHADOW_MAP_SIZE = 512;
 
-    void recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex, const std::vector<RenderObject>& sceneObjects);
+    VkImage pointShadowImage = VK_NULL_HANDLE;
+    VkDeviceMemory pointShadowMemory = VK_NULL_HANDLE;
+    VkImageView pointShadowCubeArrayView = VK_NULL_HANDLE;
+    VkSampler pointShadowSampler = VK_NULL_HANDLE;
+    VkRenderPass pointShadowRenderPass = VK_NULL_HANDLE;
+    VkPipeline pointShadowPipeline = VK_NULL_HANDLE;
+    VkPipelineLayout pointShadowPipelineLayout = VK_NULL_HANDLE;
+
+    std::vector<VkImageView> pointShadowFaceViews;
+    std::vector<VkFramebuffer> pointShadowFramebuffers;
+    bool pointShadowsDirty = true;
+
+    void createPointShadowResources();
+    void createPointShadowRenderPass();
+    void createPointShadowFramebuffers();
+    void createPointShadowPipeline();
+    void recordPointShadowPass(
+        VkCommandBuffer commandBuffer,
+        uint32_t imageIndex,
+        const std::vector<RenderObject>& sceneObjects,
+        const std::unordered_map<uint32_t, std::vector<InstanceData>>& batchedInstances
+    );
+
+    void createTextureImage(unsigned char* pixels, int texWidth, int texHeight, bool isLinear = false);
+
+    void recordCommandBuffer(VkCommandBuffer commandBuffer, uint32_t imageIndex, const std::vector<RenderObject>& sceneObjects, const Matrix4x4& viewProj);
     void createBuffer(VkDeviceSize size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, VkBuffer& buffer, VkDeviceMemory& bufferMemory);
     void cleanupSwapChain();
     void recreateSwapChain();
     VkCommandBuffer beginSingleTimeCommands();
     void endSingleTimeCommands(VkCommandBuffer commandBuffer);
-    void transitionImageLayout(VkImage image, VkFormat format, VkImageLayout oldLayout, VkImageLayout newLayout);
     void copyBufferToImage(VkBuffer buffer, VkImage image, uint32_t width, uint32_t height);
     void cleanupTexture();
     void createTextureSampler();
@@ -230,6 +336,6 @@ private:
     VkFormat findDepthFormat();
     VkFormat findSupportedFormat(VkFormat* candidates, int candidateCount, VkImageTiling tiling, VkFormatFeatureFlags features);
     uint32_t findMemoryType(uint32_t typeFilter, VkMemoryPropertyFlags properties);
-    void createImage(uint32_t width, uint32_t height, VkFormat format, VkImageTiling tiling, VkImageUsageFlags usage, VkMemoryPropertyFlags properties, VkImage& image, VkDeviceMemory& imageMemory);
-    VkImageView createImageView(VkImage image, VkFormat format, VkImageAspectFlags aspectFlags);
+
+    std::vector<SceneLightSpawn> importedLights;
 };

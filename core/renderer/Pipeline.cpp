@@ -8,9 +8,11 @@
 Pipeline::Pipeline(VkDevice device, VkRenderPass renderPass, VkDescriptorSetLayout descriptorSetLayout,
     const std::string& vertFilePath, const std::string& fragFilePath,
     const std::string& tescFilePath, const std::string& teseFilePath,
-    VkPolygonMode polygonMode, VkCullModeFlags cullMode)
+    VkPolygonMode polygonMode, VkCullModeFlags cullMode,
+    bool enableBlending, bool depthWriteEnable)
     : device(device) {
-    createGraphicsPipeline(renderPass, descriptorSetLayout, vertFilePath, fragFilePath, tescFilePath, teseFilePath, polygonMode, cullMode);
+    createGraphicsPipeline(renderPass, descriptorSetLayout, vertFilePath, fragFilePath,
+        tescFilePath, teseFilePath, polygonMode, cullMode, enableBlending, depthWriteEnable);
 }
 
 Pipeline::~Pipeline() {
@@ -26,45 +28,14 @@ void Pipeline::bind(VkCommandBuffer commandBuffer) {
     vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, graphicsPipeline);
 }
 
-VkShaderModule Pipeline::createShaderModule(const std::string& filename) {
-    std::ifstream file(filename, std::ios::ate | std::ios::binary);
-    if (!file.is_open()) throw std::runtime_error("failed to open shader file: " + filename);
-
-    size_t fileSize = static_cast<size_t>(file.tellg());
-    file.seekg(0);
-
-    size_t bufferSizeInBytes = (fileSize + 3) & ~3;
-    size_t uint32Count = bufferSizeInBytes / 4;
-    uint32_t* buffer = new uint32_t[uint32Count];
-    memset(buffer, 0, bufferSizeInBytes);
-
-    file.read(reinterpret_cast<char*>(buffer), fileSize);
-    file.close();
-
-    VkShaderModuleCreateInfo createInfo{};
-    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-    createInfo.codeSize = fileSize;
-    createInfo.pCode = buffer;
-
-    VkShaderModule shaderModule;
-    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
-        delete[] buffer;
-        throw std::runtime_error("failed to create shader module!");
-    }
-
-    delete[] buffer;
-    return shaderModule;
-}
-
 void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLayout descriptorSetLayout,
     const std::string& vertFilePath, const std::string& fragFilePath,
-    const std::string& tescFilePath, const std::string& teseFilePath, // <-- ADDED
-    VkPolygonMode polygonMode, VkCullModeFlags cullMode)
+    const std::string& tescFilePath, const std::string& teseFilePath,
+    VkPolygonMode polygonMode, VkCullModeFlags cullMode,
+    bool enableBlending, bool depthWriteEnable)
 {
-    // 1. Determine if we are using tessellation based on provided paths
     bool useTessellation = !tescFilePath.empty() && !teseFilePath.empty();
 
-    // 2. Load the standard shaders
     VkShaderModule vertShaderModule = createShaderModule(vertFilePath);
     VkShaderModule fragShaderModule = createShaderModule(fragFilePath);
     VkShaderModule tescShaderModule = VK_NULL_HANDLE;
@@ -74,7 +45,6 @@ void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLa
     shaderStages.push_back({ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vertShaderModule, "main" });
     shaderStages.push_back({ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fragShaderModule, "main" });
 
-    // 3. Conditionally load and add tessellation shaders
     if (useTessellation) {
         tescShaderModule = createShaderModule(tescFilePath);
         teseShaderModule = createShaderModule(teseFilePath);
@@ -92,11 +62,9 @@ void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLa
     vertexInputInfo.vertexAttributeDescriptionCount = static_cast<uint32_t>(attributeDescriptions.size());
     vertexInputInfo.pVertexAttributeDescriptions = attributeDescriptions.data();
 
-    // 4. Set Topology dynamically: Patch List for Tessellation, Triangle List for standard
     VkPrimitiveTopology topology = useTessellation ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineInputAssemblyStateCreateInfo inputAssembly{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, nullptr, 0, topology, VK_FALSE };
 
-    // 5. Setup Tessellation State (Requires 3 control points since we are working with triangles)
     VkPipelineTessellationStateCreateInfo tessellationState{};
     if (useTessellation) {
         tessellationState.sType = VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO;
@@ -104,29 +72,49 @@ void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLa
     }
 
     VkPipelineViewportStateCreateInfo viewportState{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, nullptr, 0, 1, nullptr, 1, nullptr };
-    
-    // NOTE: Keep an eye on Cull Mode here! If your cube is inside out, change VK_CULL_MODE_BACK_BIT to VK_CULL_MODE_FRONT_BIT or VK_CULL_MODE_NONE
+
     VkPipelineRasterizationStateCreateInfo rasterizer{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_FALSE, polygonMode, cullMode, VK_FRONT_FACE_COUNTER_CLOCKWISE, VK_FALSE, 0.0f, 0.0f, 0.0f, 1.0f };
-    
+
     VkPipelineMultisampleStateCreateInfo multisampling{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, nullptr, 0, VK_SAMPLE_COUNT_1_BIT, VK_FALSE, 0.0f, nullptr, VK_FALSE, VK_FALSE };
-    VkPipelineDepthStencilStateCreateInfo depthStencil{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO, nullptr, 0, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS, VK_FALSE, VK_FALSE, {}, {}, 0.0f, 0.0f };
+
+    VkPipelineDepthStencilStateCreateInfo depthStencil{
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        nullptr,
+        0,
+        VK_TRUE,
+        depthWriteEnable ? VK_TRUE : VK_FALSE,
+        enableBlending ? VK_COMPARE_OP_LESS_OR_EQUAL : VK_COMPARE_OP_LESS,
+        VK_FALSE,
+        VK_FALSE,
+        {},
+        {},
+        0.0f,
+        0.0f
+    };
 
     VkPipelineColorBlendAttachmentState colorBlendAttachment{};
     colorBlendAttachment.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
-    colorBlendAttachment.blendEnable = VK_FALSE;
+    colorBlendAttachment.blendEnable = enableBlending ? VK_TRUE : VK_FALSE;
+    if (enableBlending) {
+        colorBlendAttachment.srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+        colorBlendAttachment.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        colorBlendAttachment.colorBlendOp = VK_BLEND_OP_ADD;
+        colorBlendAttachment.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        colorBlendAttachment.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        colorBlendAttachment.alphaBlendOp = VK_BLEND_OP_ADD;
+    }
 
     VkPipelineColorBlendStateCreateInfo colorBlending{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, nullptr, 0, VK_FALSE, VK_LOGIC_OP_COPY, 1, &colorBlendAttachment };
 
     VkPushConstantRange pushConstantRange{};
     pushConstantRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
     pushConstantRange.offset = 0;
-    pushConstantRange.size = sizeof(Matrix4x4) + (sizeof(uint32_t) * 4); // Size of one 32-bit integer
+    pushConstantRange.size = sizeof(Matrix4x4) + (sizeof(uint32_t) * 6) + (sizeof(float) * 3); // 100 bytes
 
     VkPipelineLayoutCreateInfo pipelineLayoutInfo{};
     pipelineLayoutInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
     pipelineLayoutInfo.setLayoutCount = 1;
     pipelineLayoutInfo.pSetLayouts = &descriptorSetLayout;
-    // Attach the Push Constant to the Pipeline Layout
     pipelineLayoutInfo.pushConstantRangeCount = 1;
     pipelineLayoutInfo.pPushConstantRanges = &pushConstantRange;
 
@@ -139,11 +127,11 @@ void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLa
 
     VkGraphicsPipelineCreateInfo pipelineInfo{};
     pipelineInfo.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
-    pipelineInfo.stageCount = static_cast<uint32_t>(shaderStages.size()); // Dynamic stage count
+    pipelineInfo.stageCount = static_cast<uint32_t>(shaderStages.size());
     pipelineInfo.pStages = shaderStages.data();
     pipelineInfo.pVertexInputState = &vertexInputInfo;
     pipelineInfo.pInputAssemblyState = &inputAssembly;
-    pipelineInfo.pTessellationState = useTessellation ? &tessellationState : nullptr; // Dynamic tessellation state
+    pipelineInfo.pTessellationState = useTessellation ? &tessellationState : nullptr;
     pipelineInfo.pViewportState = &viewportState;
     pipelineInfo.pRasterizationState = &rasterizer;
     pipelineInfo.pMultisampleState = &multisampling;
@@ -157,11 +145,40 @@ void Pipeline::createGraphicsPipeline(VkRenderPass renderPass, VkDescriptorSetLa
         throw std::runtime_error("failed to create graphics pipeline!");
     }
 
-    // 6. Cleanup loaded modules
     vkDestroyShaderModule(device, fragShaderModule, nullptr);
     vkDestroyShaderModule(device, vertShaderModule, nullptr);
     if (useTessellation) {
         vkDestroyShaderModule(device, tescShaderModule, nullptr);
         vkDestroyShaderModule(device, teseShaderModule, nullptr);
     }
+}
+
+VkShaderModule Pipeline::createShaderModule(const std::string& filename) {
+    return createShaderModule(device, filename);
+}
+
+VkShaderModule Pipeline::createShaderModule(VkDevice device, const std::string& filename) {
+    std::ifstream file(filename, std::ios::ate | std::ios::binary);
+    if (!file.is_open()) {
+        throw std::runtime_error("Failed to open shader file: " + filename);
+    }
+
+    size_t fileSize = static_cast<size_t>(file.tellg());
+    file.seekg(0);
+
+    size_t uint32Count = (fileSize + 3) / 4;
+    std::vector<uint32_t> buffer(uint32Count, 0);
+    file.read(reinterpret_cast<char*>(buffer.data()), fileSize);
+    file.close();
+
+    VkShaderModuleCreateInfo createInfo{};
+    createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    createInfo.codeSize = fileSize;
+    createInfo.pCode = buffer.data();
+
+    VkShaderModule shaderModule;
+    if (vkCreateShaderModule(device, &createInfo, nullptr, &shaderModule) != VK_SUCCESS) {
+        throw std::runtime_error("Failed to create shader module!");
+    }
+    return shaderModule;    
 }
